@@ -26,6 +26,27 @@ The CLI is `agent-bridge` (source: `bin/agent-bridge.mjs` in this plugin). Every
    macOS notification when each job ends.
 7. Mention `privacy` notes (non-zero-data-retention models) before sending private code to such a model the first time.
 
+## Budget policy (how to spend the three budgets)
+
+Optimize total work finished, not just Claude's share. No budget is free. Value order, most precious first:
+
+1. **Claude (you):** the most valuable. Spend it on what only you do well: planning, specs, acceptance tests,
+   judgment, final review. Never on bulk reading or exploration that a worker can do.
+2. **Cursor:** one monthly pool. Once spent it is gone until the cycle resets, and it is the only access to the
+   top-tier models (Fable, Grok, GPT). Bring Cursor in only when a task clearly needs a top model (hard
+   implementation, an important cross-family review) and say why when you propose it. Default to medium effort.
+   Watch the pace line in `agent-bridge quota`. The user has a small on-demand cap above the plan: never go near
+   it. If the plan pool is above ~85% used, do not propose Cursor without the user explicitly asking.
+3. **Antigravity:** the default workhorse. The 5-hour window refills and the weekly limit is larger, so unused
+   capacity is lost: use it for exploration, briefs, routine implementation and most reviews.
+
+Efficiency rules for every worker:
+- Medium effort by default. High/xhigh only for genuinely hard implementation, never for reviews or questions.
+- One reviewer by default; two (cross-checking) only for risky changes.
+- Point workers at the right files (`--files`) and keep the brief on, so they do not re-explore.
+- Let the worker that already read the code do the follow-up (`fix` / `promote`) instead of a fresh session.
+- See `models.md` next to this file for what each model is good at, before proposing one.
+
 ## Workflow for a coding task (test-first: spend Claude tokens on the spec, not on reading code)
 
 1. **Define "done" as tests.** Write small failing acceptance tests yourself (in the repo, uncommitted is fine) that
