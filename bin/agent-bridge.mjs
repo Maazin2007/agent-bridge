@@ -160,7 +160,7 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
     });
     if (w.session_id) job.session_id = w.session_id;
     if (watch && J.tryGit(watch, 'status', '--porcelain') !== before) {
-      w.readonly_violation = `a read-only worker changed files in ${watch}; check \`git status\` there`;
+      w.readonly_violation = `files in ${watch} changed while a read-only worker ran (could also be you or Claude editing meanwhile); check \`git status\``;
     }
   }
 
@@ -280,7 +280,7 @@ const commands = {
   async run() {
     const task = rest.join(' ').trim() || die('give the task as the last argument');
     const { job, brief } = newJob({ task, model: pickModel(o.model?.[0]), mode: o.edit ? 'edit' : 'readonly' });
-    out(await execute(job, taskPrompt(job, brief), 'run'));
+    out(await execute(job, taskPrompt(job, brief), 'run', { summaryMax: job.mode === 'edit' ? SUMMARY_MAX : 12000 }));
   },
 
   async fix() {
