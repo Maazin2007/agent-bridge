@@ -518,25 +518,27 @@ Be concrete and factual, no filler. Output only the brief.`;
       spawn(process.execPath, [process.argv[1], 'quota', '--refresh-cache'], { stdio: 'ignore', detached: true }).unref();
     }
     const parts = [];
-    const pct = (left) => `${Math.round(left)}%${left < 20 ? '⚠' : ''}`;
+    // Each provider gets its own colored mark: agy = cyan ▲, cursor = magenta ◆.
+    const MARK = { agy: '\x1b[36m▲\x1b[0m', cursor: '\x1b[35m◆\x1b[0m' };
+    const pct = (left) => `${Math.round(left)}%${left < 20 ? ' ⚠' : ''}`;
     const gem = q?.agy?.pools?.['Gemini Models'];
-    if (gem) parts.push(`agy wk ${gem.weekly ? pct(gem.weekly.remaining_pct) : '?'} 5h ${gem.five_hour ? pct(gem.five_hour.remaining_pct) : '?'}`);
+    if (gem) parts.push(`${MARK.agy} agy wk ${gem.weekly ? pct(gem.weekly.remaining_pct) : '?'} 5h ${gem.five_hour ? pct(gem.five_hour.remaining_pct) : '?'}`);
     if (typeof q?.cursor?.total_used_pct === 'number') {
-      parts.push(`cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`);
+      parts.push(`${MARK.cursor} cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`);
     }
     const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
     const short = (id) => id.replace(/^(claude|gemini)-(4-)?/, '').replace(/-medium/, '-med');
     for (const j of running.slice(0, 3)) {
-      // progress() reads "12m · 7 tool calls · last: ... · thinking"; keep minutes, tool count and activity
+      // progress() reads "12m · 7 tool calls · last: ... · thinking"; keep tool count and activity
       const p = progress(j).split(' · ');
       const tools = p.find((x) => /tool call/.test(x))?.split(' ')[0] ?? '0';
-      const act = p.includes('writing') ? ' ✎' : p.includes('thinking') ? ' …' : '';
+      const act = p.includes('writing') ? ' ✍️' : p.includes('thinking') ? ' 💭' : '';
       const sec = j.started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(j.started_at)) / 1000)) : 0;
       const clock = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; // local clock, never asks the worker
-      parts.push(`▶ ${short(j.model)} ${clock} ${tools}🔧${act}`);
+      parts.push(`${MARK[j.provider] || '▶'} ${short(j.model)} ${clock} 🔧${tools}${act}`);
     }
     if (running.length > 3) parts.push(`+${running.length - 3} more`);
-    process.stdout.write(parts.length ? parts.join(' · ') : 'agent-bridge: idle');
+    process.stdout.write(parts.length ? parts.join('  │  ') : 'agent-bridge: idle');
   },
 
   async status() {
