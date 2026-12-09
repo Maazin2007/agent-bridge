@@ -57,6 +57,7 @@ Efficiency rules for every worker:
    agent-bridge run --model "<m>" --edit --lock <test files> --verify "<test command>" "<numbered task list>"
    ```
    - Number the task items; the worker's structured `report` answers per item.
+   - Pass `--files <paths>` (repeatable or comma-separated) to tell the worker which files to read first (also supported by `bakeoff`, `promote`, and `review`).
    - `--lock` restores those files if the worker edits them (it cannot pass by weakening your tests).
    - To act on an earlier review or analysis, pass `--from <job> [--items 1,4]` instead of retyping it.
    - Split parallel jobs **by file**, not by topic. If results show `overlaps`, apply one, then `sync` the other.
@@ -76,6 +77,7 @@ Efficiency rules for every worker:
 
 `agent-bridge run --model "<m>" "<question>"` (no `--edit`) for repo mapping, research, explanations, plans.
 Follow-ups go to the same session: `agent-bridge fix <job> "<follow-up question>"`.
+To turn a read-only run or working-tree review into an edit job in the same session and worktree: `agent-bridge promote <job> "<instructions>" [--verify "<cmd>"] [--lock <paths>]`.
 Several `--model` flags ask all of them in parallel (one command, one notification). Then merge the answers for the user:
 group overlapping points, credit which model found what, flag disagreements, and verify claims against the code first.
 

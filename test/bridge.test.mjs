@@ -19,7 +19,7 @@ process.env.AGENT_BRIDGE_NOTIFY = 'off';
 for (const f of ['agy.mjs', 'cursor-agent.mjs']) fs.chmodSync(path.join(here, 'fakes', f), 0o755);
 
 const { fixJson, parseAgy, parseCursor, resolveModel, parseAgyModels, parseCursorModels, classify } = await import('../lib/workers.mjs');
-const { parseAgyUsage, unsealCursorToken, findAgyPool, cursorPool, cursorQuota } = await import('../lib/quota.mjs');
+const { parseAgyUsage, unsealCursorToken, findAgyPool, cursorPool, cursorQuota, quotaCheck, cursorPace, minusOneMonth, isAheadOfPace } = await import('../lib/quota.mjs');
 const { newJobId } = await import('../lib/jobs.mjs');
 
 test('agy output with raw newlines in strings parses', () => {
@@ -281,8 +281,12 @@ test('review counts numbered/bold findings, warns on reviewer commit without ove
     FAKE_REVIEW_RESPONSE: '1. **[HIGH]** math.mjs:1 — bug\\n2) [MED] math.mjs:2 — edge\\n**[LOW]** math.mjs:3 — nit',
   }, 'review', r.job, '--model', 'neon high');
   assert.equal(rv.findings, 3, JSON.stringify(rv));
-  assert.match(rv.warning, /files or commits in .* changed/, 'HEAD commit by reviewer flagged');
+  assert.match(rv.warning, /read-only worker modified files; the changes were discarded/, 'HEAD commit by reviewer flagged and discarded');
   assert.match(rv.warning, /both google/, 'same-family warning preserved alongside violation');
+  const rvJob = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(rv.log)), 'jobs', `${rv.job}.json`), 'utf8'));
+  assert.notEqual(rvJob.worktree, r.worktree, 'reviewer runs in its own worktree, not the author worktree');
+  assert.ok(!fs.existsSync(path.join(rvJob.worktree, 'sneaky.txt')), 'reviewer changes discarded by reset+clean');
+  assert.ok(!fs.existsSync(path.join(r.worktree, 'sneaky.txt')), 'author worktree untouched');
 
   bridgeEnv(env, 'mark', rv.job, '--confirmed', '3');
   bridgeEnv(env, 'mark', rv.job, '--confirmed', '1');
@@ -530,4 +534,200 @@ test('config brief_model writes the brief automatically once; report measures Cl
   const rep = sh(process.execPath, [CLI, 'report'], dir, env).stdout;
   assert.match(rep, /CLAUDE \(measured from 1 Claude Code session transcript/, rep);
   assert.match(rep, /input 110 · cache writes 50 · cache reads 1\.0k · output 35/, 'streamed duplicates counted once');
+});
+
+test('item 1: readonly/review worktrees, subdir cwd, promote, and cleanup --all', () => {
+  const isoHome = path.join(tmp, 'home-item1');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+  const dir = mkRepo('repo-item1', {
+    'math.mjs': 'export const add = (a, b) => a - b;\n',
+    'test.mjs': "import { add } from './math.mjs';\nif (add(2, 3) !== 5) process.exit(1);\n",
+  });
+  fs.mkdirSync(path.join(dir, 'sub'));
+  fs.writeFileSync(path.join(dir, 'sub/note.txt'), 'hi\n');
+
+  // Read-only in git repo subdir gets its own worktree with cwd at relative subdir
+  const ro = bridgeIn(path.join(dir, 'sub'), ['run', '--model', 'hydrogen low', 'inspect math'], env);
+  assert.equal(ro.status, 'completed', JSON.stringify(ro));
+  const roJob = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(ro.log)), 'jobs', `${ro.job}.json`), 'utf8'));
+  assert.ok(roJob.worktree && fs.existsSync(roJob.worktree), 'readonly job in git repo has worktree');
+  assert.equal(roJob.cwd, path.join(roJob.worktree, 'sub'), 'cwd is relative subdir inside worktree');
+
+  // Non-git folder stays in place with no worktree
+  const plain = path.join(tmp, 'plain-dir');
+  fs.mkdirSync(plain);
+  fs.writeFileSync(path.join(plain, 'a.txt'), 'hi\n');
+  const roPlain = bridgeIn(plain, ['run', '--model', 'hydrogen low', 'inspect plain'], env);
+  const roPlainJob = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(roPlain.log)), 'jobs', `${roPlain.job}.json`), 'utf8'));
+  assert.equal(roPlainJob.worktree, undefined, 'non-git folder has no worktree');
+
+  // Promote read-only job into edit job keeping session, worktree, base, with --verify and --lock
+  const ro2 = bridgeIn(dir, ['run', '--model', 'hydrogen low', 'read math'], env);
+  const ro2Before = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(ro2.log)), 'jobs', `${ro2.job}.json`), 'utf8'));
+  const pr = bridgeIn(dir, ['promote', ro2.job, '--verify', 'node test.mjs', '--lock', 'test.mjs', 'REPORT_PLEASE fix add'], env);
+  assert.equal(pr.status, 'passed', JSON.stringify(pr));
+  assert.equal(pr.action, 'promote');
+  assert.equal(pr.mode, 'edit');
+  const ro2After = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(ro2.log)), 'jobs', `${ro2.job}.json`), 'utf8'));
+  assert.equal(ro2After.worktree, ro2Before.worktree);
+  assert.equal(ro2After.base, ro2Before.base);
+  assert.equal(ro2After.session_id, ro2Before.session_id);
+  const prLog = fs.readFileSync(pr.log, 'utf8');
+  assert.match(prLog, /You may now edit files in this same workspace \(the one you just read\)\./);
+  assert.match(prLog, new RegExp(`resume ${ro2Before.session_id}`));
+
+  // Promote working-tree review is allowed; promote review of another job is rejected
+  fs.appendFileSync(path.join(dir, 'math.mjs'), '// wip\n');
+  const wtRv = bridgeIn(dir, ['review', '--model', 'hydrogen low'], env);
+  const wtPr = bridgeIn(dir, ['promote', wtRv.job, '--verify', 'node test.mjs', 'REPORT_PLEASE fix it'], env);
+  assert.equal(wtPr.status, 'passed', JSON.stringify(wtPr));
+
+  const jobRv = bridgeIn(dir, ['review', ro2.job, '--model', 'neon high'], env);
+  const badPr = bridgeIn(dir, ['promote', jobRv.job, 'fix it'], env);
+  assert.match(badPr.error, /use run --edit --from .* --items <n,\.\.\.> on the author's task instead/);
+
+  // cleanup: readonly/review jobs clean without --force; cleanup --all removes finished readonly/review worktrees
+  assert.deepEqual(bridgeIn(dir, ['cleanup', ro.job], env).cleaned, [ro.job]);
+  assert.ok(!fs.existsSync(roJob.worktree));
+  const roExtra = bridgeIn(dir, ['run', '--model', 'hydrogen low', 'another question'], env);
+  const allCleaned = bridgeIn(dir, ['cleanup', '--all'], env).cleaned;
+  assert.ok(allCleaned.includes(jobRv.job) && allCleaned.includes(roExtra.job), JSON.stringify(allCleaned));
+  assert.ok(!allCleaned.includes(ro2.job), 'unapplied edit job not removed by cleanup --all');
+  bridgeIn(dir, ['cleanup', ro2.job, '--force'], env);
+  bridgeIn(dir, ['cleanup', wtRv.job, '--force'], env);
+});
+
+test('item 2: --files (repeatable and comma-separated) in run, bakeoff, promote, and review', () => {
+  const isoHome = path.join(tmp, 'home-files');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+  const dir = mkRepo('repo-files', { 'math.mjs': 'export const add = (a, b) => a - b;\n', 'other.mjs': 'export const x = 1;\n' });
+  const want = /START WITH THESE FILES \(read them first; only explore beyond them if the task needs it\): math\.mjs, other\.mjs/;
+
+  const r = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--files', 'math.mjs,other.mjs', 'check files'], env);
+  assert.match(fs.readFileSync(r.log, 'utf8'), want);
+
+  const p = bridgeIn(dir, ['promote', r.job, '--files', 'math.mjs', '--files', 'other.mjs', 'fix it'], env);
+  assert.match(fs.readFileSync(p.log, 'utf8'), want);
+
+  const rv = bridgeIn(dir, ['review', r.job, '--model', 'neon high', '--files', 'math.mjs, other.mjs'], env);
+  assert.match(fs.readFileSync(rv.log, 'utf8'), want);
+
+  const bk = bridgeIn(dir, ['bakeoff', '--model', 'hydrogen low', '--model', 'cursor fable 5.2 high', '--files', 'math.mjs', '--files', 'other.mjs', 'fix add'], env);
+  for (const res of bk.results) assert.match(fs.readFileSync(res.log, 'utf8'), want);
+});
+
+test('item 3: report SCORECARD tok/pass and REVIEWERS tok/confirmed', () => {
+  const isoHome = path.join(tmp, 'home-report-metrics');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+  const dir = mkRepo('repo-metrics', {
+    'math.mjs': 'export const add = (a, b) => a - b;\n',
+    'test.mjs': "import { add } from './math.mjs';\nif (add(2, 3) !== 5) process.exit(1);\n",
+  });
+  // hydrogen fails round 1 (1050 tok), passes round 2 (1050 tok) -> 2100 tok / 1 pass = 2.1k
+  const r1 = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', '--verify', 'node test.mjs', 'fix add'], env);
+  assert.equal(r1.status, 'verify_failed');
+  const r2 = bridgeIn(dir, ['fix', r1.job, 'use +'], env);
+  assert.equal(r2.status, 'passed');
+
+  // neon review (1050 tok), marked 0 then 2 confirmed -> 1050 / 2 = 525
+  const rv = bridgeIn(dir, ['review', r1.job, '--model', 'neon high'], env);
+  bridgeIn(dir, ['mark', rv.job, '--confirmed', '0'], env);
+  bridgeIn(dir, ['mark', rv.job, '--confirmed', '2'], env);
+
+  // grok review (2080 tok), marked 0 -> tok/confirmed '-'
+  const rv2 = bridgeIn(dir, ['review', r1.job, '--model', 'cursor grok 4.7 medium'], env);
+  bridgeIn(dir, ['mark', rv2.job, '--confirmed', '0'], env);
+
+  const rep = sh(process.execPath, [CLI, 'report'], dir, env).stdout;
+  assert.match(rep, /tok\/pass/, rep);
+  assert.match(rep, /gemini-4-hydrogen-low\s+1\s+0%\s+100%\s+2\.0\s+2\.1k\s+2\.1k/, rep);
+  assert.match(rep, /gemini-4-neon-high\s+1 reviews, 2 findings, precision 100%, tok\/confirmed 525/, rep);
+  assert.match(rep, /grok-4\.7-medium\s+1 reviews, 2 findings, precision 0%, tok\/confirmed -/, rep);
+});
+
+test('item 4: lean output instructions in FINISH, REPORT_INSTRUCTIONS, and review prompt', () => {
+  const isoHome = path.join(tmp, 'home-lean');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+  const dir = mkRepo('repo-lean', { 'math.mjs': 'export const add = (a, b) => a - b;\n' });
+  const plainRef = /Write file references as plain path:line text, never as markdown links or file:\/\/ URLs\./;
+
+  const ro = bridgeIn(dir, ['run', '--model', 'hydrogen low', 'explain add'], env);
+  assert.match(fs.readFileSync(ro.log, 'utf8'), plainRef);
+
+  const ed = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', 'fix add'], env);
+  assert.match(fs.readFileSync(ed.log, 'utf8'), plainRef);
+
+  const rv = bridgeIn(dir, ['review', ed.job, '--model', 'neon high'], env);
+  const rvLog = fs.readFileSync(rv.log, 'utf8');
+  assert.match(rvLog, plainRef);
+  assert.match(rvLog, /At most 12 findings, most important first, one or two lines each\./);
+});
+
+test('item 5 & 6: Cursor quota guard, pacing, ahead-of-pace warning, and statusline bolt', async () => {
+  assert.equal(minusOneMonth('2026-03-31T00:00:00.000Z'), '2026-02-28T00:00:00.000Z');
+  assert.equal(minusOneMonth('2026-12-15T12:00:00.000Z'), '2026-11-15T12:00:00.000Z');
+
+  const start = '2026-11-01T00:00:00.000Z';
+  const end = '2026-12-01T00:00:00.000Z';
+  const mid = Date.parse('2026-11-16T00:00:00.000Z'); // 50% elapsed
+  const onPace = cursorPace({ cycle_start: start, cycle_end: end, auto_used_pct: 40, api_used_pct: 55.26 }, mid);
+  assert.deepEqual(onPace, { used_pct: 55.3, elapsed_pct: 50 });
+  assert.equal(isAheadOfPace(onPace), false);
+
+  const aheadPace = cursorPace({ cycle_start: start, cycle_end: end, auto_used_pct: 20, api_used_pct: 70 }, mid);
+  assert.deepEqual(aheadPace, { used_pct: 70, elapsed_pct: 50 });
+  assert.equal(isAheadOfPace(aheadPace), true);
+
+  // Blocked at >= 100% without allowOver; includes on-demand spend if > 0
+  const blocked = await quotaCheck('cursor', 'claude-fable-5-2-high', {
+    cursor: { api_used_pct: 100, auto_used_pct: 10, on_demand_cents: { used: 350, limit: 2000 }, pace: { used_pct: 100, elapsed_pct: 50 } },
+  });
+  assert.equal(blocked.blocked, true);
+  assert.match(blocked.warning, /Cursor plan pool is used up; continuing would bill on-demand\. Rerun with --force only if the user explicitly agreed\./);
+  assert.match(blocked.warning, /\$3\.50 of \$20\.00/);
+
+  // Allowed when allowOver is true
+  const forced = await quotaCheck('cursor', 'claude-fable-5-2-high', {
+    allowOver: true,
+    cursor: { api_used_pct: 100, auto_used_pct: 10, on_demand_cents: { used: 0, limit: 2000 }, pace: { used_pct: 100, elapsed_pct: 50 } },
+  });
+  assert.equal(forced.blocked, undefined);
+  assert.match(forced.warning, /ahead of pace ⚠/);
+
+  // Ahead-of-pace warning even when below 80% used
+  const paceWarn = await quotaCheck('cursor', 'claude-fable-5-2-high', {
+    cursor: { api_used_pct: 45, auto_used_pct: 10, pace: { used_pct: 45, elapsed_pct: 20 } },
+  });
+  assert.equal(paceWarn.blocked, undefined);
+  assert.match(paceWarn.warning, /Pace: 45% used, 20% of the cycle elapsed → ahead of pace ⚠/);
+
+  // statusline appends ' ⚡' after cursor percentage when ahead of pace
+  const isoHome = path.join(tmp, 'home-pace-sl');
+  fs.mkdirSync(isoHome, { recursive: true });
+  const cacheFile = path.join(isoHome, 'quota-cache.json');
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    at: Date.now(),
+    agy: { pools: {} },
+    cursor: { total_used_pct: 50, auto_used_pct: 20, api_used_pct: 60, pace: { used_pct: 60, elapsed_pct: 30 } },
+  }));
+  const slAhead = sh(process.execPath, [CLI, 'statusline'], repo, { AGENT_BRIDGE_HOME: isoHome }).stdout.replace(/\x1b\[\d+m/g, '');
+  assert.match(slAhead, /◆ cursor 40% ⚡/);
+
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    at: Date.now(),
+    agy: { pools: {} },
+    cursor: { total_used_pct: 50, auto_used_pct: 20, api_used_pct: 40, pace: { used_pct: 40, elapsed_pct: 35 } },
+  }));
+  const slOk = sh(process.execPath, [CLI, 'statusline'], repo, { AGENT_BRIDGE_HOME: isoHome }).stdout.replace(/\x1b\[\d+m/g, '');
+  assert.match(slOk, /◆ cursor 60%/);
+  assert.doesNotMatch(slOk, /⚡/);
+});
+
+test('item 7: help text and SKILL.md document promote and --files', () => {
+  const help = sh(process.execPath, [CLI, '--help']).stdout;
+  assert.match(help, /promote <job>/);
+  assert.match(help, /--files <paths>/);
+  const skill = fs.readFileSync(path.join(here, '../skills/agent-bridge/SKILL.md'), 'utf8');
+  assert.match(skill, /agent-bridge promote <job>/);
+  assert.match(skill, /--files <paths>/);
 });

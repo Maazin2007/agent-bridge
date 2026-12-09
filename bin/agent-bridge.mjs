@@ -7,7 +7,7 @@ import path from 'node:path';
 import * as J from '../lib/jobs.mjs';
 import { spawn } from 'node:child_process';
 import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf, live, killTree, exitHooks } from '../lib/workers.mjs';
-import { agyQuota, cursorQuota, quotaCheck, findAgyPool } from '../lib/quota.mjs';
+import { agyQuota, cursorQuota, quotaCheck, findAgyPool, isAheadOfPace } from '../lib/quota.mjs';
 import { parseFindings, matchFindings, extractReport, REPORT_INSTRUCTIONS } from '../lib/text.mjs';
 
 const MAX_ROUNDS = 3;
@@ -25,9 +25,12 @@ const HELP = `agent-bridge <command> [options]
   run --model "<m>" [--edit] [--verify "<cmd>"] "<task>"
                                        read-only by default; --edit works in an isolated worktree.
                                        Read-only with several --model: all answer in parallel
+      --files <paths>                  files to read first (repeatable or comma-separated; also bakeoff/promote/review)
       --lock <path>                    (edit) files the worker must not change, e.g. acceptance tests you wrote;
                                        restored before verification if it does
       --from <job> [--items 1,3]       attach an earlier job's output (or just those numbered findings)
+  promote <job> "<instructions>" [--verify "<cmd>"] [--lock <path>]
+                                       turn a read-only run or working-tree review into an edit job in the same session
   fix <job> "<notes>" [--force]        resume the SAME worker session with notes / failing checks
   handoff <job> --model "<m>" ["<notes>"]  continue a stopped job with another model, keeping its work
   review [<job>] --model "<m>" [--focus bugs|security|architecture|adversarial]
@@ -59,7 +62,7 @@ try {
       cwd: { type: 'string' }, focus: { type: 'string' }, force: { type: 'boolean' },
       'no-brief': { type: 'boolean' }, confirmed: { type: 'string' }, refresh: { type: 'boolean' },
       days: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' }, 'refresh-cache': { type: 'boolean' },
-      lock: { type: 'string', multiple: true }, from: { type: 'string', multiple: true }, items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+      lock: { type: 'string', multiple: true }, files: { type: 'string', multiple: true }, from: { type: 'string', multiple: true }, items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
     },
   }));
 } catch (e) { console.log(JSON.stringify({ error: e.message })); process.exit(2); }
@@ -105,7 +108,7 @@ function briefState(dir, root) {
 
 // ---------- prompts ----------
 
-const FINISH = 'End with a short plain-text summary: what you did, which files changed, and anything left undone or uncertain.';
+const FINISH = 'End with a short plain-text summary: what you did, which files changed, and anything left undone or uncertain. Write file references as plain path:line text, never as markdown links or file:// URLs.';
 function editRules(job) {
   return ['RULES: work only inside the current directory. You do not need to commit.',
     job.verify ? `Before you finish, run \`${job.verify}\` and make it pass. If you cannot, say exactly what still fails.`
@@ -113,11 +116,16 @@ function editRules(job) {
 }
 // Edit jobs end with a machine-readable checklist (lib/text.mjs) so Claude reviews items, not transcripts.
 const finish = (job) => (job.mode === 'edit' ? REPORT_INSTRUCTIONS : FINISH);
+function filesSection() {
+  const list = (o.files || []).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean);
+  return list.length ? `START WITH THESE FILES (read them first; only explore beyond them if the task needs it): ${list.join(', ')}` : '';
+}
 function taskPrompt(job, brief, context) {
   return [
     job.mode === 'readonly' && 'READ-ONLY: do not create, modify or delete any files. Investigate and answer.',
     brief && `PROJECT BRIEF (written earlier by another agent; if it disagrees with the code, trust the code):\n${brief}`,
     context && `CONTEXT FROM EARLIER JOBS (selected by Claude; act on this):\n${context}`,
+    filesSection(),
     `TASK:\n${job.task}`,
     job.mode === 'edit' && editRules(job),
     finish(job),
@@ -140,11 +148,12 @@ function contextFromJobs() {
 
 // ---------- jobs ----------
 
-function newJob({ task, model, mode, briefed = true }) {
+function newJob({ task, model, mode, briefed = true, from = null }) {
   const cwd = path.resolve(o.cwd || process.cwd());
   const gitRoot = J.repoRoot(cwd);
+  const hasHead = gitRoot && Boolean(J.tryGit(gitRoot, 'rev-parse', 'HEAD'));
   if (mode === 'edit' && !gitRoot) die('edit mode needs a git repository (run git init first)');
-  if (gitRoot && mode === 'edit' && !J.tryGit(gitRoot, 'rev-parse', 'HEAD')) die('the repository has no commits yet; make one first');
+  if (mode === 'edit' && !hasHead) die('the repository has no commits yet; make one first');
   const root = gitRoot || cwd;
   const dir = J.stateDir(root);
   const id = J.newJobId();
@@ -155,8 +164,14 @@ function newJob({ task, model, mode, briefed = true }) {
     verify: o.verify || null, timeout: posNumber('timeout', defaultTimeout(model.id)),
     log: path.join(dir, 'logs', `${id}.log`), created: new Date().toISOString(), round: 0, history: [],
   };
+  if (mode === 'edit' || (mode === 'readonly' && hasHead)) {
+    Object.assign(job, J.createWorktree(root, dir, id, from));
+    if (mode === 'readonly') {
+      const rel = path.relative(root, cwd);
+      job.cwd = rel ? path.join(job.worktree, rel) : job.worktree;
+    }
+  }
   if (mode === 'edit') {
-    Object.assign(job, J.createWorktree(root, dir, id));
     job.locked = (o.lock || []).map((p) => path.relative(root, path.resolve(cwd, p)));
     const missing = job.locked.filter((p) => !fs.existsSync(path.join(job.worktree, p)));
     if (missing.length) { J.removeWorktree(root, job); die(`--lock paths not found: ${missing.join(', ')}`); }
@@ -255,7 +270,7 @@ async function execute(job, prompt, action, opts) {
 
 async function attempt(job, prompt, action, { session = null, summaryMax = SUMMARY_MAX, enrich } = {}) {
   job.round += 1;
-  const q = await quotaCheck(job.provider, job.model);
+  const q = await quotaCheck(job.provider, job.model, { allowOver: Boolean(o.force) });
   let w;
   if (q.blocked) {
     w = { ok: false, status: 'quota_exceeded', text: '', error: q.warning, usage: null, elapsed_sec: 0 };
@@ -265,16 +280,19 @@ async function attempt(job, prompt, action, { session = null, summaryMax = SUMMA
     job.pid_started = Date.now();
     job.started_at = new Date().toISOString();
     J.saveJob(job);
-    const watch = job.mode !== 'edit' && J.repoRoot(job.cwd || job.root);
-    var before = watch ? J.tryGit(watch, 'status', '--porcelain') : null;
-    var beforeHead = watch ? J.tryGit(watch, 'rev-parse', 'HEAD') : null;
     w = await runWorker({
       provider: job.provider, model: job.model, prompt, cwd: job.cwd || job.worktree || job.root,
       readonly: job.mode !== 'edit', session, timeoutSec: job.timeout, logFile: job.log,
     });
     if (w.session_id) job.session_id = w.session_id;
-    if (watch && (J.tryGit(watch, 'status', '--porcelain') !== before || J.tryGit(watch, 'rev-parse', 'HEAD') !== beforeHead)) {
-      w.readonly_violation = `files or commits in ${watch} changed while a read-only worker ran (could also be you or Claude editing meanwhile); check \`git status\` and \`git log\``;
+    if (job.mode !== 'edit' && job.worktree && job.base) {
+      const dirty = J.tryGit(job.worktree, 'status', '--porcelain');
+      const head = J.tryGit(job.worktree, 'rev-parse', 'HEAD');
+      if (dirty || (head && head !== job.base)) {
+        w.readonly_violation = 'read-only worker modified files; the changes were discarded';
+        J.tryGit(job.worktree, 'reset', '-q', '--hard', job.base);
+        J.tryGit(job.worktree, 'clean', '-fdq');
+      }
     }
   }
 
@@ -366,6 +384,9 @@ function quotaLines(aq, cq) {
     for (const [label, used] of [['Cursor models (Auto, Composer)', cq.auto_used_pct], ['Other models (Fable, GPT, ...)', cq.api_used_pct], ['Total', cq.total_used_pct]]) {
       if (typeof used === 'number') lines.push(`    ${label.padEnd(32)} ${bar(100 - used)}${warn(100 - used)}`);
     }
+    if (cq.pace) {
+      lines.push(`    Pace: ${cq.pace.used_pct}% used, ${cq.pace.elapsed_pct}% of the cycle elapsed → ${isAheadOfPace(cq.pace) ? 'ahead of pace ⚠' : 'on pace'}`);
+    }
     if (cq.on_demand_cents) lines.push(`    ${'On-demand spend'.padEnd(32)} $${(cq.on_demand_cents.used / 100).toFixed(2)} of $${(cq.on_demand_cents.limit / 100).toFixed(2)}`);
   }
   return lines;
@@ -395,7 +416,7 @@ async function freshQuota() {
 // Writes the shared project brief with a read-only worker. Saved from the full reply, never a truncated summary.
 async function makeBrief(m) {
   const { job } = newJob({ task: 'write the project brief', model: m, mode: 'readonly', briefed: false });
-  job.cwd = job.root;
+  job.cwd = job.worktree || job.root;
   const prompt = `READ-ONLY. Explore this repository and write a PROJECT BRIEF that other coding agents will read before working here.
 Markdown, at most ~120 lines. Cover:
 - what the project is and does
@@ -518,11 +539,39 @@ const commands = {
     out(autoBrief ? { ...res, auto_brief: autoBrief } : res);
   },
 
+  async promote() {
+    const job = J.loadJob(rest[0] || die('which job?'));
+    const instructions = rest.slice(1).join(' ').trim() || die('give instructions for what to change');
+    if (job.status === 'running') die(`job ${job.id} is still running`);
+    if (job.mode === 'review' && job.target) die(`use run --edit --from ${job.id} --items <n,...> on the author's task instead`);
+    if (job.mode === 'edit') die(`job ${job.id} is already an edit job; use fix instead`);
+    if (job.mode !== 'readonly' && job.mode !== 'review') die(`cannot promote a ${job.mode} job`);
+    if (!job.worktree) die(`job ${job.id} has no worktree (not in a git repo)`);
+    requireWorktree(job);
+    if (!job.session_id) die('no worker session to resume (the worker never started). Use run --edit instead.');
+    const cwd = path.resolve(o.cwd || process.cwd());
+    const locked = (o.lock || []).map((p) => path.relative(job.root, path.resolve(cwd, p)));
+    const missing = locked.filter((p) => !fs.existsSync(path.join(job.worktree, p)));
+    if (missing.length) die(`--lock paths not found: ${missing.join(', ')}`);
+    job.mode = 'edit';
+    job.verify = o.verify || null;
+    job.locked = locked;
+    if (o.timeout) job.timeout = posNumber('timeout', job.timeout);
+    const prompt = [
+      'You may now edit files in this same workspace (the one you just read).',
+      filesSection(),
+      instructions,
+      editRules(job),
+      finish(job),
+    ].filter(Boolean).join('\n\n');
+    out(await execute(job, prompt, 'promote', { session: job.session_id }));
+  },
+
   async fix() {
     const job = J.loadJob(rest[0] || die('which job?'));
     const notes = rest.slice(1).join(' ').trim();
     if (job.status === 'running') die(`job ${job.id} is still running`);
-    if (job.mode === 'edit') requireWorktree(job);
+    if (job.mode === 'edit' || job.worktree) requireWorktree(job);
     if (!job.session_id) die('no worker session to resume (the worker never started). Use handoff instead.');
     if (job.round >= MAX_ROUNDS && !o.force) die(`job ${job.id} has used ${job.round} rounds (limit ${MAX_ROUNDS}). Ask the user before continuing; then rerun with --force.`);
     if (o.verify) job.verify = o.verify;
@@ -540,7 +589,7 @@ const commands = {
   async handoff() {
     const job = J.loadJob(rest[0] || die('which job?'));
     if (job.status === 'running') die(`job ${job.id} is still running`);
-    if (job.mode === 'edit') requireWorktree(job);
+    if (job.mode === 'edit' || job.worktree) requireWorktree(job);
     const m = pickModel(o.model?.[0]);
     const notes = rest.slice(1).join(' ').trim();
     let diff = '';
@@ -578,11 +627,12 @@ const commands = {
       adversarial: 'break it: find inputs, states and sequences that make this change fail',
     };
     if (!FOCUS[focus]) die(`--focus must be one of ${Object.keys(FOCUS).join(', ')}`);
-    let diff, cwd;
+    let diff, cwd, targetHead = null;
     if (target) {
-      if (!target.worktree) die('that job is read-only; there is no diff to review');
+      if (target.mode !== 'edit' || !target.worktree) die('that job is read-only; there is no diff to review');
       requireWorktree(target);
       cwd = target.worktree;
+      targetHead = J.git(cwd, 'rev-parse', 'HEAD');
       const dr = J.run('git', ['-C', cwd, 'diff', target.base, 'HEAD']);
       if (dr.code !== 0) die(`git diff failed: ${(dr.err || dr.out).trim()}`);
       diff = dr.out;
@@ -599,13 +649,14 @@ const commands = {
     const prompt = [
       'READ-ONLY CODE REVIEW. Do not modify any files. You may read files in this workspace for context.',
       `Focus on ${FOCUS[focus]}.`,
-      'Report only real problems you can point to in the code. One line per finding:\n- [HIGH|MED|LOW] path:line — what is wrong — how it fails (a concrete input or scenario) — the fix',
+      filesSection(),
+      'Report only real problems you can point to in the code. At most 12 findings, most important first, one or two lines each. Write file references as plain path:line text, never as markdown links or file:// URLs.\n- [HIGH|MED|LOW] path:line — what is wrong — how it fails (a concrete input or scenario) — the fix',
       'If you find nothing significant, reply exactly: No significant issues found.',
       `DIFF:\n${headCap(diff, DIFF_MAX, 'diff too long; read the remaining changed files directly')}`,
-    ].join('\n\n');
+    ].filter(Boolean).join('\n\n');
     const reviewWith = async (m) => {
-      const { job } = newJob({ task: `review (${focus}) of ${target ? target.id : 'working tree'}`, model: m, mode: 'readonly', briefed: false });
-      Object.assign(job, { mode: 'review', cwd, target: target?.id || null, reviewed_model: target?.model || null });
+      const { job } = newJob({ task: `review (${focus}) of ${target ? target.id : 'working tree'}`, model: m, mode: 'readonly', briefed: false, from: targetHead });
+      Object.assign(job, { mode: 'review', target: target?.id || null, reviewed_model: target?.model || null });
       let findings = [];
       const res = await execute(job, prompt, 'review', {
         summaryMax: models.length > 1 ? 1500 : 6000,
@@ -682,7 +733,7 @@ const commands = {
 
   async apply() {
     const job = J.loadJob(rest[0] || die('which job?'));
-    if (!job.worktree) die('read-only job: nothing to apply');
+    if (job.mode !== 'edit' || !job.worktree) die('read-only job: nothing to apply');
     if (job.status === 'running') die(`job ${job.id} is still running`);
     requireWorktree(job);
     if (job.status === 'applied' && !o.force) die(`job ${job.id} is already applied (use --force to apply it again)`);
@@ -728,12 +779,12 @@ const commands = {
   async cleanup() {
     const root = J.repoRoot(path.resolve(o.cwd || process.cwd()));
     const jobs = o.all
-      ? J.allJobs().filter((j) => j.root === root && j.status === 'applied' && j.worktree && !j.cleaned)
-      : [J.loadJob(rest[0] || die('which job? (or --all for every applied job in this repo)'))];
+      ? J.allJobs().filter((j) => j.root === root && j.worktree && !j.cleaned && j.status !== 'running' && (j.status === 'applied' || j.mode !== 'edit'))
+      : [J.loadJob(rest[0] || die('which job? (or --all for every applied/read-only job in this repo)'))];
     const done = [];
     for (const job of jobs) {
       if (job.status === 'running') continue;
-      if (job.worktree && !job.cleaned && job.status !== 'applied' && !o.force) {
+      if (job.mode === 'edit' && job.worktree && !job.cleaned && job.status !== 'applied' && !o.force) {
         die(`job ${job.id} is ${job.status}, not applied: cleanup deletes its worktree and branch, so its work would be lost. Apply it first, or use --force to discard it.`);
       }
       if (job.worktree) J.removeWorktree(job.root, job);
@@ -829,7 +880,8 @@ const commands = {
     const gem = findAgyPool(q?.agy?.pools, 'gemini')?.[1];
     if (gem) parts.push(`${MARK.agy} agy wk ${gem.weekly ? pct(gem.weekly.remaining_pct) : '?'} 5h ${gem.five_hour ? pct(gem.five_hour.remaining_pct) : '?'}`);
     if (typeof q?.cursor?.total_used_pct === 'number') {
-      parts.push(`${MARK.cursor} cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`);
+      const bolt = isAheadOfPace(q.cursor.pace) ? ' ⚡' : '';
+      parts.push(`${MARK.cursor} cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}${bolt}`);
     }
     const running = J.allJobs().filter((j) => j.status === 'running' && !J.jobDied(j));
     const short = (id) => id.replace(/^(claude|gemini)-(4-)?/, '').replace(/-medium/, '-med');
@@ -897,7 +949,7 @@ const commands = {
     }
     const applied = new Map(all.filter((e) => e.kind === 'applied').map((e) => [e.job, e.model]));
     const score = {};
-    const entry = (m) => (score[m] ||= { jobs: 0, verified: 0, first: 0, passed: 0, rounds: 0, tokens: 0, applied: 0 });
+    const entry = (m) => (score[m] ||= { jobs: 0, verified: 0, first: 0, passed: 0, rounds: 0, tokens: 0, vtokens: 0, applied: 0 });
     for (const [id, jobCalls] of Object.entries(jobs)) {
       const modelsInJob = new Set(jobCalls.map((c) => c.model));
       for (const m of modelsInJob) entry(m).jobs++;
@@ -906,28 +958,34 @@ const commands = {
       const verified = jobCalls.filter((c) => c.verify !== null);
       if (!verified.length) continue;
       for (const m of modelsInJob) entry(m).verified++;
+      for (const c of jobCalls) entry(c.model).vtokens += (c.in || 0) + (c.out || 0);
       const firstCall = jobCalls.find((c) => c.round === 1);
       if (firstCall?.verify === true) entry(firstCall.model).first++;
       const pass = jobCalls.find((c) => c.verify === true);
       if (pass) { entry(pass.model).passed++; entry(pass.model).rounds += pass.round; }
     }
     lines.push('SCORECARD (authoring model; pass rates only count jobs run with --verify)');
-    lines.push(`  ${'model'.padEnd(34)} ${'jobs'.padStart(4)} ${'1st-try'.padStart(8)} ${'passed'.padStart(7)} ${'avg rnds'.padStart(8)} ${'tok/job'.padStart(8)} ${'applied'.padStart(7)}`);
+    lines.push(`  ${'model'.padEnd(34)} ${'jobs'.padStart(4)} ${'1st-try'.padStart(8)} ${'passed'.padStart(7)} ${'avg rnds'.padStart(8)} ${'tok/job'.padStart(8)} ${'tok/pass'.padStart(8)} ${'applied'.padStart(7)}`);
     const pct = (a, b) => (b ? `${Math.round((100 * a) / b)}%` : '-');
     for (const [m, s] of Object.entries(score)) {
-      lines.push(`  ${m.padEnd(34)} ${String(s.jobs).padStart(4)} ${pct(s.first, s.verified).padStart(8)} ${pct(s.passed, s.verified).padStart(7)} ${(s.passed ? (s.rounds / s.passed).toFixed(1) : '-').padStart(8)} ${fmt(s.tokens / s.jobs).padStart(8)} ${String(s.applied).padStart(7)}`);
+      lines.push(`  ${m.padEnd(34)} ${String(s.jobs).padStart(4)} ${pct(s.first, s.verified).padStart(8)} ${pct(s.passed, s.verified).padStart(7)} ${(s.passed ? (s.rounds / s.passed).toFixed(1) : '-').padStart(8)} ${fmt(s.tokens / s.jobs).padStart(8)} ${(s.passed ? fmt(s.vtokens / s.passed) : '-').padStart(8)} ${String(s.applied).padStart(7)}`);
     }
     if (!Object.keys(score).length) lines.push('  (no coding jobs yet)');
 
     const reviews = {};
-    const reviewer = (m) => (reviews[m] ||= { reviews: 0, findings: 0, confirmed: 0, marked: 0 });
-    for (const c of calls.filter((c) => c.action === 'review')) { reviewer(c.model).reviews++; reviewer(c.model).findings += c.findings || 0; }
+    const reviewer = (m) => (reviews[m] ||= { reviews: 0, findings: 0, confirmed: 0, marked: 0, tokens: 0 });
+    for (const c of calls.filter((c) => c.action === 'review')) {
+      const r = reviewer(c.model);
+      r.reviews++; r.findings += c.findings || 0; r.tokens += (c.in || 0) + (c.out || 0);
+    }
     const lastMark = new Map();
     for (const m of all.filter((e) => e.kind === 'mark')) lastMark.set(m.job, m);
     for (const m of lastMark.values()) { reviewer(m.model).confirmed += m.confirmed; reviewer(m.model).marked += m.total; }
     if (Object.keys(reviews).length) {
       lines.push('', 'REVIEWERS (precision = findings that held up when checked)');
-      for (const [m, r] of Object.entries(reviews)) lines.push(`  ${m.padEnd(34)} ${r.reviews} reviews, ${r.findings} findings, precision ${pct(r.confirmed, r.marked)}`);
+      for (const [m, r] of Object.entries(reviews)) {
+        lines.push(`  ${m.padEnd(34)} ${r.reviews} reviews, ${r.findings} findings, precision ${pct(r.confirmed, r.marked)}, tok/confirmed ${r.confirmed ? fmt(r.tokens / r.confirmed) : '-'}`);
+      }
     }
 
     const q = await freshQuota();
