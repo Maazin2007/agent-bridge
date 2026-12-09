@@ -914,7 +914,7 @@ const commands = {
     }
     const gem = findAgyPool(q?.agy?.pools, 'gemini')?.[1];
     if (gem) {
-      blocks.push([ICONS.agy, `${paint(C.cyan, 'agy')} 5h ${gem.five_hour ? meter(gem.five_hour.remaining_pct) : '?'}`,
+      blocks.push([ICONS.agy, `${paint(C.cyan, 'gemini')} 5h ${gem.five_hour ? meter(gem.five_hour.remaining_pct) : '?'}`,
         `wk ${gem.weekly ? `${Math.round(gem.weekly.remaining_pct)}%` : '?'}`]);
     }
     if (typeof q?.cursor?.total_used_pct === 'number') {

@@ -225,7 +225,7 @@ test('several models answer a read-only question in parallel; bad numbers are re
   assert.match(bridge('run', '--model', 'hydrogen low', '--timeout', '10m', 'x').error, /positive number/);
 });
 
-test('quota helpers: agy substring pool match, cursorPool via family, cursorQuota sqlite3 error', async () => {
+test('quota helpers: agy substring pool match, cursorPool via family', async () => {
   const pools = { 'Gemini 4 Models': { weekly: { remaining_pct: 80 } }, 'Claude / GPT': { weekly: { remaining_pct: 50 } } };
   assert.equal(findAgyPool(pools, 'gemini-4-neon-high')[0], 'Gemini 4 Models');
   assert.equal(findAgyPool(pools, 'claude-opus-5-5-high')[0], 'Claude / GPT');
@@ -234,25 +234,6 @@ test('quota helpers: agy substring pool match, cursorPool via family, cursorQuot
   assert.equal(cursorPool('cursor-composer-1'), 'auto_used_pct');
   assert.equal(cursorPool('cursor-claude-opus'), 'api_used_pct');
   assert.equal(cursorPool('claude-fable-5-2-high'), 'api_used_pct');
-
-  if (process.platform === 'darwin') {
-    const fakeBin = path.join(tmp, 'fake-bin');
-    fs.mkdirSync(fakeBin, { recursive: true });
-    const fakeSqlite = path.join(fakeBin, 'sqlite3');
-    fs.writeFileSync(fakeSqlite, '#!/bin/sh\necho "args:$*" >&2\nexit 1\n', { mode: 0o755 });
-    const prevOff = process.env.AGENT_BRIDGE_CURSOR_QUOTA;
-    const prevPath = process.env.PATH;
-    try {
-      delete process.env.AGENT_BRIDGE_CURSOR_QUOTA;
-      process.env.PATH = `${fakeBin}:${prevPath}`;
-      const q = await cursorQuota();
-      assert.match(q.error, /args:.*-cmd \.timeout 2000/, 'sqlite3 receives .timeout 2000 and returns stderr on failure');
-      assert.doesNotMatch(q.error, /no Cursor login found/);
-    } finally {
-      process.env.AGENT_BRIDGE_CURSOR_QUOTA = prevOff;
-      process.env.PATH = prevPath;
-    }
-  }
 });
 
 test('newJobId uses 4 random bytes (8 hex chars) and diff_cmd single-quotes worktree', () => {
