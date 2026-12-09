@@ -1,0 +1,489 @@
+#!/usr/bin/env node
+// agent-bridge: let Claude Code hand work to Antigravity (agy) and Cursor (cursor-agent) workers,
+// verify it, and keep receipts. Prints one compact JSON result per command for Claude to read.
+import { parseArgs } from 'node:util';
+import fs from 'node:fs';
+import path from 'node:path';
+import * as J from '../lib/jobs.mjs';
+import { loadModels, resolveModel, runWorker, family } from '../lib/workers.mjs';
+import { agyQuota, cursorQuota, quotaCheck } from '../lib/quota.mjs';
+
+const MAX_ROUNDS = 3;
+const SUMMARY_MAX = 1500;
+const DIFF_MAX = 60000;
+const BRIEF_STALE_COMMITS = 15;
+const BRIEF_STALE_DAYS = 14;
+
+const HELP = `agent-bridge <command> [options]
+
+  models [filter] [--refresh]          list worker models (cached 24h)
+  resolve "<plain english>"            show which exact model a phrase means
+  quota                                Antigravity + Cursor quota (no model calls)
+  run --model "<m>" [--edit] [--verify "<cmd>"] "<task>"
+                                       read-only by default; --edit works in an isolated worktree
+  fix <job> "<notes>" [--force]        resume the SAME worker session with notes / failing checks
+  handoff <job> --model "<m>" ["<notes>"]  continue a stopped job with another model, keeping its work
+  review [<job>] --model "<m>" [--focus bugs|security|architecture|adversarial]
+                                       read-only review of a job's diff (or the working tree)
+  mark <review-job> --confirmed <n>    record how many review findings held up (scorecard)
+  bakeoff --model "<a>" --model "<b>" [--verify "<cmd>"] "<task>"
+  brief --model "<m>" [--force]        write/refresh the shared project brief
+  apply <job>                          apply a job's changes to your working tree (uncommitted)
+  cleanup <job> | --all                remove a job's worktree (--all: every applied job in this repo)
+  status [<job>] [--all]               list jobs, or show one job's last result
+  report [--days 7]                    savings, scorecard and quota
+
+  common: --provider agy|cursor  --cwd <dir>  --timeout <sec, default 1200>  --no-brief`;
+
+let o, positionals;
+try {
+  ({ values: o, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      model: { type: 'string', short: 'm', multiple: true }, provider: { type: 'string' },
+      edit: { type: 'boolean' }, verify: { type: 'string' }, timeout: { type: 'string' },
+      cwd: { type: 'string' }, focus: { type: 'string' }, force: { type: 'boolean' },
+      'no-brief': { type: 'boolean' }, confirmed: { type: 'string' }, refresh: { type: 'boolean' },
+      days: { type: 'string' }, all: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    },
+  }));
+} catch (e) { console.log(JSON.stringify({ error: e.message })); process.exit(2); }
+const [cmd, ...rest] = positionals;
+
+const out = (x) => console.log(typeof x === 'string' ? x : JSON.stringify(x, null, 2));
+function die(error, extra = {}) { out({ error, ...extra }); process.exit(2); }
+const headCap = (s, max, note) => (s.length <= max ? s : `${s.slice(0, max)}\n[... truncated: ${note}]`);
+
+// ---------- models ----------
+
+function pickModel(query) {
+  if (!query) die('name a model, e.g. --model "neon high" or --model "cursor fable 5.2 xhigh"');
+  if (o.provider && !['agy', 'cursor'].includes(o.provider)) die('--provider must be agy or cursor');
+  let r = resolveModel(query, loadModels(), o.provider);
+  if (r.error) r = resolveModel(query, loadModels(true), o.provider); // maybe a brand-new model
+  if (r.error) die(`${r.error}. Ask the user which one they mean.`, { candidates: r.candidates.map((c) => `${c.provider}: ${c.id}  (${c.label})`) });
+  return r;
+}
+
+// ---------- brief ----------
+
+function briefState(dir, root) {
+  const meta = J.readJson(path.join(dir, 'brief.json'));
+  const file = path.join(dir, 'brief.md');
+  if (!meta || !fs.existsSync(file)) return { status: 'none' };
+  const behind = Number(J.tryGit(root, 'rev-list', '--count', `${meta.commit}..HEAD`) ?? 999);
+  const days = (Date.now() - Date.parse(meta.created)) / 864e5;
+  const stale = behind > BRIEF_STALE_COMMITS || days > BRIEF_STALE_DAYS;
+  return { status: stale ? 'stale' : 'fresh', text: fs.readFileSync(file, 'utf8'), commits_behind: behind, path: file };
+}
+
+// ---------- prompts ----------
+
+const FINISH = 'End with a short plain-text summary: what you did, which files changed, and anything left undone or uncertain.';
+function editRules(job) {
+  return ['RULES: work only inside the current directory. You do not need to commit.',
+    job.verify ? `Before you finish, run \`${job.verify}\` and make it pass. If you cannot, say exactly what still fails.`
+      : 'If the project has tests for what you touched, run them.'].join('\n');
+}
+function taskPrompt(job, brief) {
+  return [
+    job.mode === 'readonly' && 'READ-ONLY: do not create, modify or delete any files. Investigate and answer.',
+    brief && `PROJECT BRIEF (written earlier by another agent; if it disagrees with the code, trust the code):\n${brief}`,
+    `TASK:\n${job.task}`,
+    job.mode === 'edit' && editRules(job),
+    FINISH,
+  ].filter(Boolean).join('\n\n');
+}
+
+// ---------- jobs ----------
+
+function newJob({ task, model, mode, briefed = true }) {
+  const cwd = path.resolve(o.cwd || process.cwd());
+  const gitRoot = J.repoRoot(cwd);
+  if (mode === 'edit' && !gitRoot) die('edit mode needs a git repository (run git init first)');
+  if (gitRoot && mode === 'edit' && !J.tryGit(gitRoot, 'rev-parse', 'HEAD')) die('the repository has no commits yet; make one first');
+  const root = gitRoot || cwd;
+  const dir = J.stateDir(root);
+  const id = J.newJobId();
+  const job = {
+    id, root, state_dir: dir, task, mode, cwd: mode === 'edit' ? null : cwd,
+    provider: model.provider, model: model.id, label: model.label, origin_model: model.id,
+    verify: o.verify || null, timeout: Number(o.timeout || 1200),
+    log: path.join(dir, 'logs', `${id}.log`), created: new Date().toISOString(), round: 0, history: [],
+  };
+  if (mode === 'edit') Object.assign(job, J.createWorktree(root, dir, id));
+  const b = briefed && !o['no-brief'] ? briefState(dir, root) : { status: 'skipped' };
+  job.brief_status = b.status;
+  J.saveJob(job);
+  return { job, brief: b.text };
+}
+
+function runVerify(job) {
+  const r = J.run('sh', ['-c', job.verify], { cwd: job.worktree, timeout: 900000, env: { ...process.env, CI: '1' } });
+  fs.appendFileSync(job.log, `\n===== verify: ${job.verify} (exit ${r.code})\n${r.out}${r.err}\n`);
+  const passed = r.code === 0;
+  return { cmd: job.verify, passed, ...(passed ? {} : { output_tail: J.tail(r.out + r.err, 60) }) };
+}
+
+function nextHint(job, res) {
+  const left = MAX_ROUNDS - job.round;
+  const fix = left > 0 ? `agent-bridge fix ${job.id} "<notes>" (${left} round${left === 1 ? '' : 's'} left)` : 'round limit reached: ask the user before more fixes (fix --force)';
+  switch (res.status) {
+    case 'passed': case 'completed':
+      return job.mode === 'edit'
+        ? `Review the diff with diff_cmd. Then: agent-bridge apply ${job.id} | ${fix} | agent-bridge review ${job.id} --model "<different family>"`
+        : `Follow up with: agent-bridge fix ${job.id} "<question>"`;
+    case 'verify_failed': return `Read verify.output_tail and the diff, then ${fix}`;
+    case 'quota_exceeded': case 'timeout': case 'failed': case 'died':
+      return `Work so far is kept. Continue with another model: agent-bridge handoff ${job.id} --model "<model>"`;
+    case 'auth_failed': return `Tell the user to log in to ${job.provider === 'agy' ? 'agy' : 'cursor-agent (cursor-agent login)'}.`;
+    default: return undefined;
+  }
+}
+
+// One worker turn + verification + receipts. Returns the compact result.
+async function execute(job, prompt, action, { session = null, summaryMax = SUMMARY_MAX, enrich } = {}) {
+  job.round += 1;
+  const q = await quotaCheck(job.provider, job.model);
+  let w;
+  if (q.blocked) {
+    w = { ok: false, status: 'quota_exceeded', text: '', error: q.warning, usage: null, elapsed_sec: 0 };
+  } else {
+    job.status = 'running';
+    job.pid = process.pid;
+    J.saveJob(job);
+    w = await runWorker({
+      provider: job.provider, model: job.model, prompt, cwd: job.cwd || job.worktree || job.root,
+      readonly: job.mode !== 'edit', session, timeoutSec: job.timeout, logFile: job.log,
+    });
+    if (w.session_id) job.session_id = w.session_id;
+  }
+
+  let verify = null;
+  if (job.mode === 'edit') {
+    if (job.verify && w.status === 'completed') verify = runVerify(job);
+    J.commitAll(job.worktree, `agent-bridge: ${job.id} round ${job.round} (${job.model})`); // keep partial work too
+  }
+  const status = w.status === 'completed' && verify ? (verify.passed ? 'passed' : 'verify_failed') : w.status;
+
+  const res = {
+    job: job.id, action, status, provider: job.provider, model: job.model, mode: job.mode, round: job.round,
+    elapsed_sec: w.elapsed_sec, summary: J.cap(w.text, summaryMax),
+    ...(status !== 'completed' && status !== 'passed' && w.error ? { error: J.cap(w.error, 600) } : {}),
+    ...(verify ? { verify } : {}),
+  };
+  if (job.mode === 'edit') {
+    Object.assign(res, J.diffInfo(job.worktree, job.base), {
+      diff_cmd: `git -C ${job.worktree} diff ${job.base.slice(0, 12)}..HEAD`, worktree: job.worktree,
+    });
+  }
+  if (q.warning || q.info) res.quota = q.warning ? `WARNING: ${q.warning}` : q.info;
+  if (/NO ZDR/i.test(job.label || '')) res.privacy = 'this model is not zero-data-retention: the provider may keep the code it saw';
+  if (job.brief_status && job.brief_status !== 'skipped' && action !== 'brief') res.brief = job.brief_status;
+  const extra = enrich ? enrich(w, res) || {} : {};
+  res.tokens = w.usage;
+  res.log = job.log;
+  res.next ??= nextHint(job, res);
+
+  job.status = status;
+  job.last_result = res;
+  job.history.push({ round: job.round, action, provider: job.provider, model: job.model, status, at: new Date().toISOString() });
+  J.saveJob(job);
+  J.ledger({
+    kind: 'call', job: job.id, action, mode: job.mode, provider: job.provider, model: job.model, family: family(job.model),
+    origin_model: job.origin_model, round: job.round, status, verify: verify ? verify.passed : null,
+    elapsed_sec: w.elapsed_sec, ...(w.usage || {}), returned_chars: JSON.stringify(res).length, ...extra,
+  });
+  return res;
+}
+
+// ---------- commands ----------
+
+const commands = {
+  async models() {
+    const m = loadModels(o.refresh);
+    const filter = rest.join(' ').toLowerCase();
+    for (const p of ['agy', 'cursor']) {
+      const list = m[p].filter((x) => !filter || `${x.id} ${x.label}`.toLowerCase().includes(filter));
+      out(`== ${p} (${list.length})\n${list.map((x) => `  ${x.id.padEnd(36)} ${x.label}`).join('\n')}`);
+    }
+  },
+
+  async resolve() { out(pickModel(rest.join(' '))); },
+
+  async quota() { out({ agy: agyQuota(), cursor: await cursorQuota() }); },
+
+  async run() {
+    const task = rest.join(' ').trim() || die('give the task as the last argument');
+    const { job, brief } = newJob({ task, model: pickModel(o.model?.[0]), mode: o.edit ? 'edit' : 'readonly' });
+    out(await execute(job, taskPrompt(job, brief), 'run'));
+  },
+
+  async fix() {
+    const job = J.loadJob(rest[0] || die('which job?'));
+    const notes = rest.slice(1).join(' ').trim();
+    if (job.status === 'running') die(`job ${job.id} is still running`);
+    if (!job.session_id) die('no worker session to resume (the worker never started). Use handoff instead.');
+    if (job.round >= MAX_ROUNDS && !o.force) die(`job ${job.id} has used ${job.round} rounds (limit ${MAX_ROUNDS}). Ask the user before continuing; then rerun with --force.`);
+    if (o.verify) job.verify = o.verify;
+    const last = job.last_result?.verify;
+    const prompt = [
+      'FOLLOW-UP on your previous work, in the same workspace.',
+      notes && `NOTES FROM THE REVIEWER:\n${notes}`,
+      last && !last.passed && `The check \`${last.cmd}\` failed:\n${last.output_tail}`,
+      job.mode === 'edit' && editRules(job),
+      FINISH,
+    ].filter(Boolean).join('\n\n');
+    out(await execute(job, prompt, 'fix', { session: job.session_id }));
+  },
+
+  async handoff() {
+    const job = J.loadJob(rest[0] || die('which job?'));
+    if (job.status === 'running') die(`job ${job.id} is still running`);
+    const m = pickModel(o.model?.[0]);
+    const notes = rest.slice(1).join(' ').trim();
+    const diff = job.worktree ? J.run('git', ['-C', job.worktree, 'diff', job.base, 'HEAD']).out : '';
+    const b = briefState(job.state_dir, job.root);
+    const prompt = [
+      job.mode === 'readonly' && 'READ-ONLY: do not create, modify or delete any files.',
+      b.text && `PROJECT BRIEF (if it disagrees with the code, trust the code):\n${b.text}`,
+      `You are taking over a task that another agent (${job.model}) started but did not finish. It stopped with status: ${job.status}.`,
+      `ORIGINAL TASK:\n${job.task}`,
+      job.last_result?.summary && `ITS LAST MESSAGE:\n${job.last_result.summary}`,
+      diff.trim() && `WORK SO FAR (already in this workspace; diff from the starting point):\n${headCap(diff, 30000, 'inspect the files for the rest')}`,
+      notes && `NOTES:\n${notes}`,
+      'Continue from the current state of the files and finish the task.',
+      job.mode === 'edit' && editRules(job),
+      FINISH,
+    ].filter(Boolean).join('\n\n');
+    Object.assign(job, { provider: m.provider, model: m.id, label: m.label, session_id: null });
+    out(await execute(job, prompt, 'handoff'));
+  },
+
+  async review() {
+    const target = rest[0] ? J.loadJob(rest[0]) : null;
+    const m = pickModel(o.model?.[0]);
+    const focus = o.focus || 'bugs';
+    const FOCUS = {
+      bugs: 'correctness: wrong logic, missed edge cases, broken error handling, regressions',
+      security: 'security: injection, auth or permission gaps, leaked secrets, unsafe input handling',
+      architecture: 'design: wrong abstractions, coupling, things that will be hard to change. Only what matters',
+      adversarial: 'break it: find inputs, states and sequences that make this change fail',
+    };
+    if (!FOCUS[focus]) die(`--focus must be one of ${Object.keys(FOCUS).join(', ')}`);
+    let diff, cwd;
+    if (target) {
+      if (!target.worktree) die('that job is read-only; there is no diff to review');
+      cwd = target.worktree;
+      diff = J.run('git', ['-C', cwd, 'diff', target.base, 'HEAD']).out;
+    } else {
+      cwd = J.repoRoot(path.resolve(o.cwd || process.cwd())) || die('not in a git repository');
+      diff = J.run('git', ['-C', cwd, 'diff', 'HEAD']).out;
+      const untracked = J.git(cwd, 'ls-files', '--others', '--exclude-standard');
+      if (untracked) diff += `\n\nNEW UNTRACKED FILES (read them directly):\n${untracked}`;
+    }
+    if (!diff.trim()) die('nothing to review: the diff is empty');
+    o.cwd = target ? target.root : cwd; // file the review under the real repo, not the worktree path
+    const { job } = newJob({ task: `review (${focus}) of ${target ? target.id : 'working tree'}`, model: m, mode: 'readonly', briefed: false });
+    Object.assign(job, { mode: 'review', cwd, target: target?.id || null, reviewed_model: target?.model || null });
+    const prompt = [
+      'READ-ONLY CODE REVIEW. Do not modify any files. You may read files in this workspace for context.',
+      `Focus on ${FOCUS[focus]}.`,
+      'Report only real problems you can point to in the code. One line per finding:\n- [HIGH|MED|LOW] path:line — what is wrong — how it fails (a concrete input or scenario) — the fix',
+      'If you find nothing significant, reply exactly: No significant issues found.',
+      `DIFF:\n${headCap(diff, DIFF_MAX, 'diff too long; read the remaining changed files directly')}`,
+    ].join('\n\n');
+    out(await execute(job, prompt, 'review', {
+      summaryMax: 6000,
+      enrich: (w, res) => {
+        const findings = (w.text.match(/^\s*[-*]\s*\[(HIGH|MED|LOW)\]/gim) || []).length;
+        job.findings = findings;
+        res.findings = findings;
+        if (target && family(target.model) === family(m.id)) res.warning = `reviewer and author are both ${family(m.id)} models; a different family catches more`;
+        res.next = findings
+          ? `Check each finding against the code, then: agent-bridge mark ${job.id} --confirmed <how many were real>`
+          : 'No findings. Continue with your own review of the diff.';
+        return { findings, reviewed_model: target?.model || null };
+      },
+    }));
+  },
+
+  async mark() {
+    const job = J.loadJob(rest[0] || die('which review job?'));
+    if (job.mode !== 'review') die('mark is for review jobs');
+    const confirmed = Number(o.confirmed);
+    if (!Number.isInteger(confirmed) || confirmed < 0 || confirmed > (job.findings ?? 0)) die(`--confirmed must be 0..${job.findings ?? 0}`);
+    J.ledger({ kind: 'mark', job: job.id, provider: job.provider, model: job.model, confirmed, total: job.findings });
+    out({ job: job.id, reviewer: job.model, confirmed, total: job.findings });
+  },
+
+  async bakeoff() {
+    const task = rest.join(' ').trim() || die('give the task as the last argument');
+    const models = (o.model || []).map(pickModel);
+    if (models.length < 2) die('bakeoff needs at least two --model');
+    const group = `b${J.newJobId().slice(1)}`;
+    const jobs = models.map((model) => newJob({ task, model, mode: 'edit' }));
+    for (const { job } of jobs) { job.bakeoff = group; J.saveJob(job); }
+    const results = await Promise.all(jobs.map(({ job, brief }) => execute(job, taskPrompt(job, brief), 'bakeoff')));
+    out({
+      bakeoff: group,
+      compare: results.map((r) => ({
+        job: r.job, model: `${r.provider}:${r.model}`, status: r.status, files: r.changed_files?.length ?? 0,
+        diff: r.diff_stat?.split('\n').at(-1)?.trim() || '', tokens: r.tokens ? r.tokens.in + r.tokens.out : null, sec: r.elapsed_sec,
+      })),
+      results,
+      next: 'Compare the diffs (diff_cmd of each), recommend one to the user, apply it, then cleanup the others.',
+    });
+  },
+
+  async brief() {
+    const m = pickModel(o.model?.[0]);
+    const { job } = newJob({ task: 'write the project brief', model: m, mode: 'readonly', briefed: false });
+    const current = briefState(job.state_dir, job.root);
+    if (current.status === 'fresh' && !o.force) {
+      return out({ brief: 'fresh', path: current.path, commits_behind: current.commits_behind, note: 'still fresh; use --force to rewrite' });
+    }
+    job.cwd = job.root;
+    const prompt = `READ-ONLY. Explore this repository and write a PROJECT BRIEF that other coding agents will read before working here.
+Markdown, at most ~120 lines. Cover:
+- what the project is and does
+- tech stack and key versions
+- layout: the important directories/files and what lives where
+- exact commands to install, build, run, test and lint
+- conventions: style, patterns, naming, error handling
+- gotchas and things not to touch
+Be concrete and factual, no filler. Output only the brief.`;
+    const res = await execute(job, prompt, 'brief', { summaryMax: 12000 });
+    if (res.status === 'completed' && res.summary.length > 200) {
+      fs.writeFileSync(path.join(job.state_dir, 'brief.md'), res.summary + '\n');
+      J.writeJson(path.join(job.state_dir, 'brief.json'), { commit: J.tryGit(job.root, 'rev-parse', 'HEAD'), created: new Date().toISOString(), model: m.id });
+      res.brief_path = path.join(job.state_dir, 'brief.md');
+      res.summary = `${res.summary.split('\n').slice(0, 8).join('\n')}\n[... saved to brief_path]`;
+    }
+    out(res);
+  },
+
+  async apply() {
+    const job = J.loadJob(rest[0] || die('which job?'));
+    if (!job.worktree) die('read-only job: nothing to apply');
+    if (job.status === 'running') die(`job ${job.id} is still running`);
+    const diff = J.run('git', ['-C', job.worktree, 'diff', '--binary', job.base, 'HEAD']).out;
+    if (!diff.trim()) die('the job made no changes');
+    // Plain apply touches only the working tree; fall back to a 3-way merge (which also stages) on conflicts.
+    let r = J.run('git', ['-C', job.root, 'apply', '--whitespace=nowarn'], { input: diff });
+    let how = 'applied to working tree (not staged, not committed)';
+    if (r.code !== 0) {
+      r = J.run('git', ['-C', job.root, 'apply', '--3way', '--whitespace=nowarn'], { input: diff });
+      how = 'applied with a 3-way merge (changes are staged; resolve any conflict markers)';
+    }
+    if (r.code !== 0) die('could not apply: the changes conflict with your working tree', { detail: J.cap(r.err, 1500) });
+    job.status = 'applied';
+    J.saveJob(job);
+    J.ledger({ kind: 'applied', job: job.id, origin_model: job.origin_model, model: job.model, round: job.round });
+    out({ job: job.id, result: how, files: J.diffInfo(job.worktree, job.base).changed_files, next: `Commit when ready, then: agent-bridge cleanup ${job.id}` });
+  },
+
+  async cleanup() {
+    const root = J.repoRoot(path.resolve(o.cwd || process.cwd()));
+    const jobs = o.all
+      ? J.allJobs().filter((j) => j.root === root && j.status === 'applied' && j.worktree && !j.cleaned)
+      : [J.loadJob(rest[0] || die('which job? (or --all for every applied job in this repo)'))];
+    const done = [];
+    for (const job of jobs) {
+      if (job.status === 'running') continue;
+      if (job.worktree) J.removeWorktree(job.root, job);
+      job.cleaned = true;
+      J.saveJob(job);
+      done.push(job.id);
+    }
+    out({ cleaned: done });
+  },
+
+  async status() {
+    if (rest[0]) {
+      const job = J.loadJob(rest[0]);
+      return out({ ...job.last_result, status: job.status, task: job.task, history: job.history });
+    }
+    const root = J.repoRoot(path.resolve(o.cwd || process.cwd())) || path.resolve(o.cwd || process.cwd());
+    const jobs = J.allJobs().filter((j) => o.all || j.root === root)
+      .map((j) => (j.status === 'running' && !J.pidAlive(j.pid) ? { ...j, status: 'died' } : j))
+      .sort((a, b) => b.created.localeCompare(a.created)).slice(0, 25);
+    if (!jobs.length) return out('no jobs yet');
+    out(jobs.map((j) => `${j.id}  ${j.status.padEnd(14)} ${`${j.provider}:${j.model}`.padEnd(40)} r${j.round}  ${j.cleaned ? 'cleaned ' : ''}${j.task.replace(/\s+/g, ' ').slice(0, 60)}`).join('\n'));
+  },
+
+  async report() {
+    const days = Number(o.days || 7);
+    const since = new Date(Date.now() - days * 864e5).toISOString();
+    const all = J.readLedger().filter((e) => e.ts >= since);
+    const calls = all.filter((e) => e.kind === 'call');
+    const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
+    const lines = [`agent-bridge report: last ${days} day(s)`, ''];
+
+    // Savings: tokens the workers burned vs what reached Claude.
+    const byModel = {};
+    for (const c of calls) {
+      const k = `${c.provider}:${c.model}`;
+      const s = (byModel[k] ||= { calls: 0, in: 0, out: 0, cached: 0, back: 0 });
+      s.calls++; s.in += c.in || 0; s.out += c.out || 0; s.cached += c.cached || 0; s.back += (c.returned_chars || 0) / 4;
+    }
+    const tot = Object.values(byModel).reduce((a, s) => ({ in: a.in + s.in, out: a.out + s.out, back: a.back + s.back }), { in: 0, out: 0, back: 0 });
+    lines.push('SAVINGS (worker tokens on your subscriptions vs tokens handed back to Claude, est. chars/4)');
+    lines.push(`  ${'model'.padEnd(42)} ${'calls'.padStart(5)} ${'worker in'.padStart(10)} ${'out'.padStart(8)} ${'to Claude'.padStart(10)}`);
+    for (const [k, s] of Object.entries(byModel).sort((a, b) => b[1].in - a[1].in)) {
+      lines.push(`  ${k.padEnd(42)} ${String(s.calls).padStart(5)} ${fmt(s.in).padStart(10)} ${fmt(s.out).padStart(8)} ${fmt(s.back).padStart(10)}`);
+    }
+    lines.push(`  TOTAL: workers ${fmt(tot.in + tot.out)} tokens, Claude read ~${fmt(tot.back)} of results (plus the diffs it reviewed)`, '');
+
+    // Scorecard: per authoring model.
+    const jobs = {};
+    for (const c of calls.filter((c) => c.mode === 'edit')) {
+      const j = (jobs[c.job] ||= { origin: c.origin_model, calls: [] });
+      j.calls.push(c);
+    }
+    const applied = new Set(all.filter((e) => e.kind === 'applied').map((e) => e.job));
+    const score = {};
+    for (const [id, j] of Object.entries(jobs)) {
+      const verified = j.calls.filter((c) => c.verify !== null);
+      const s = (score[j.origin] ||= { jobs: 0, verified: 0, first: 0, passed: 0, rounds: 0, tokens: 0, applied: 0 });
+      s.jobs++;
+      s.tokens += j.calls.reduce((a, c) => a + (c.in || 0) + (c.out || 0), 0);
+      if (applied.has(id)) s.applied++;
+      if (!verified.length) continue;
+      s.verified++;
+      const firstCall = j.calls.find((c) => c.round === 1);
+      if (firstCall?.verify === true) s.first++;
+      const pass = j.calls.find((c) => c.verify === true);
+      if (pass) { s.passed++; s.rounds += pass.round; }
+    }
+    lines.push('SCORECARD (authoring model; pass rates only count jobs run with --verify)');
+    lines.push(`  ${'model'.padEnd(34)} ${'jobs'.padStart(4)} ${'1st-try'.padStart(8)} ${'passed'.padStart(7)} ${'avg rnds'.padStart(8)} ${'tok/job'.padStart(8)} ${'applied'.padStart(7)}`);
+    const pct = (a, b) => (b ? `${Math.round((100 * a) / b)}%` : '-');
+    for (const [m, s] of Object.entries(score)) {
+      lines.push(`  ${m.padEnd(34)} ${String(s.jobs).padStart(4)} ${pct(s.first, s.verified).padStart(8)} ${pct(s.passed, s.verified).padStart(7)} ${(s.passed ? (s.rounds / s.passed).toFixed(1) : '-').padStart(8)} ${fmt(s.tokens / s.jobs).padStart(8)} ${String(s.applied).padStart(7)}`);
+    }
+    if (!Object.keys(score).length) lines.push('  (no coding jobs yet)');
+
+    const reviews = {};
+    const reviewer = (m) => (reviews[m] ||= { reviews: 0, findings: 0, confirmed: 0, marked: 0 });
+    for (const c of calls.filter((c) => c.action === 'review')) { reviewer(c.model).reviews++; reviewer(c.model).findings += c.findings || 0; }
+    for (const m of all.filter((e) => e.kind === 'mark')) { reviewer(m.model).confirmed += m.confirmed; reviewer(m.model).marked += m.total; }
+    if (Object.keys(reviews).length) {
+      lines.push('', 'REVIEWERS (precision = findings that held up when checked)');
+      for (const [m, r] of Object.entries(reviews)) lines.push(`  ${m.padEnd(34)} ${r.reviews} reviews, ${r.findings} findings, precision ${pct(r.confirmed, r.marked)}`);
+    }
+
+    const aq = agyQuota();
+    const cq = await cursorQuota();
+    lines.push('', 'QUOTA');
+    if (aq.error) lines.push(`  agy: unavailable (${aq.error})`);
+    else for (const [pool, w] of Object.entries(aq.pools)) lines.push(`  agy ${pool}: ${Object.entries(w).map(([k, v]) => `${k} ${v.remaining_pct}% left`).join(', ')}`);
+    lines.push(cq.error ? `  cursor: unavailable (${cq.error})`
+      : `  cursor (${cq.membership}): ${cq.total_used_pct}% used total (Cursor models ${cq.auto_used_pct}%, other models ${cq.api_used_pct}%)${cq.on_demand_cents ? `, on-demand ${cq.on_demand_cents.used}/${cq.on_demand_cents.limit} cents` : ''}`);
+    out(lines.join('\n'));
+  },
+};
+
+if (!cmd || o.help || cmd === 'help') { out(HELP); process.exit(0); }
+if (!commands[cmd]) die(`unknown command "${cmd}". Run agent-bridge --help.`);
+try { await commands[cmd](); } catch (e) { die(e.message); }
