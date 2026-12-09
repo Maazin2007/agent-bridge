@@ -17,6 +17,7 @@ if (prompt.includes('SLOW_PLEASE')) {
   for (const w of ['I', ' should', ' read']) emit({ type: 'thinking', subtype: 'delta', text: w });
   emit({ type: 'tool_call', subtype: 'started', tool_call: { readToolCall: { args: { path: `${process.cwd()}/math.mjs` } } } });
   emit({ type: 'thinking', subtype: 'delta', text: ' hmm' });
+  if (!prompt.startsWith('READ-ONLY')) fs.writeFileSync('partial.txt', 'half done\n');
   await new Promise((r) => setTimeout(r, 30000)); // long enough to be cancelled
 }
 if (!prompt.startsWith('READ-ONLY')) fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');

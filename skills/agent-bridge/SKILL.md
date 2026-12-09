@@ -65,7 +65,7 @@ group overlapping points, credit which model found what, flag disagreements, and
 ## Bake-off (only when the user asks, or for a risky change and they agree to spend double)
 
 `agent-bridge bakeoff --model "<a>" --model "<b>" --verify "<cmd>" "<task>"` → compare the passing diffs,
-recommend one with reasons, `apply` the winner, `cleanup` both.
+recommend one with reasons, `apply` the winner, `cleanup` it, and `cleanup <job> --force` the loser (unapplied work is only deleted with `--force`).
 
 ## Project brief
 

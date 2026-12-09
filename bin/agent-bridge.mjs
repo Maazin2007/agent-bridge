@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as J from '../lib/jobs.mjs';
 import { spawn } from 'node:child_process';
-import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf } from '../lib/workers.mjs';
+import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf, live, killTree, exitHooks } from '../lib/workers.mjs';
 import { agyQuota, cursorQuota, quotaCheck } from '../lib/quota.mjs';
 
 const MAX_ROUNDS = 3;
@@ -14,6 +14,7 @@ const SUMMARY_MAX = 1500;
 const DIFF_MAX = 60000;
 const BRIEF_STALE_COMMITS = 15;
 const BRIEF_STALE_DAYS = 14;
+const VERIFY_TIMEOUT_MS = Number(process.env.AGENT_BRIDGE_VERIFY_TIMEOUT_MS) || 900000;
 
 const HELP = `agent-bridge <command> [options]
 
@@ -30,8 +31,9 @@ const HELP = `agent-bridge <command> [options]
   mark <review-job> --confirmed <n>    record how many review findings held up (scorecard)
   bakeoff --model "<a>" --model "<b>" [--verify "<cmd>"] "<task>"
   brief --model "<m>" [--force]        write/refresh the shared project brief
-  apply <job>                          apply a job's changes to your working tree (uncommitted)
-  cleanup <job> | --all                remove a job's worktree (--all: every applied job in this repo)
+  apply <job> [--force]                apply a job's changes to your working tree (uncommitted)
+  cleanup <job> [--force] | --all      remove a job's worktree (--all: every applied job in this repo;
+                                       --force: even if not applied, discarding its work)
   status [<job>] [--all]               list jobs (with live progress), or show one job
   cancel <job>                         stop a running worker; partial work is kept
   statusline                           one-line summary for Claude Code's status bar
@@ -128,11 +130,27 @@ function newJob({ task, model, mode, briefed = true }) {
   return { job, brief: b.text };
 }
 
+// Async so parallel workers (bakeoff) keep running; a timeout is a failed check, not an exception.
 function runVerify(job) {
-  const r = J.run('sh', ['-c', job.verify], { cwd: job.worktree, timeout: 900000, env: { ...process.env, CI: '1' } });
-  fs.appendFileSync(job.log, `\n===== verify: ${job.verify} (exit ${r.code})\n${r.out}${r.err}\n`);
-  const passed = r.code === 0;
-  return { cmd: job.verify, passed, ...(passed ? {} : { output_tail: J.tail(r.out + r.err, 60) }) };
+  return new Promise((resolve) => {
+    const child = spawn('sh', ['-c', job.verify], { cwd: job.worktree, detached: true, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    live.add(child);
+    let output = '', done = false;
+    child.stdout.on('data', (d) => { output += d; });
+    child.stderr.on('data', (d) => { output += d; });
+    const finish = (code, timedOut = false) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      live.delete(child);
+      fs.appendFileSync(job.log, `\n===== verify: ${job.verify} (${timedOut ? 'timed out' : `exit ${code}`})\n${output}\n`);
+      const passed = code === 0 && !timedOut;
+      resolve({ cmd: job.verify, passed, ...(timedOut ? { timed_out: true } : {}), ...(passed ? {} : { output_tail: J.tail(output, 60) }) });
+    };
+    const timer = setTimeout(() => { killTree(child, 'SIGKILL'); finish(null, true); }, VERIFY_TIMEOUT_MS);
+    child.on('error', (e) => { output += `could not run the check: ${e.message}\n`; finish(-1); });
+    child.on('close', (code) => finish(code));
+  });
 }
 
 function nextHint(job, res) {
@@ -151,8 +169,35 @@ function nextHint(job, res) {
   }
 }
 
-// One worker turn + verification + receipts. Returns the compact result.
-async function execute(job, prompt, action, { session = null, summaryMax = SUMMARY_MAX, enrich } = {}) {
+// Jobs this process is running. If the bridge is killed, keep their partial work and do not leave them 'running'.
+const active = new Set();
+exitHooks.push(() => {
+  for (const job of active) {
+    try { if (job.mode === 'edit') J.commitAll(job.worktree, `agent-bridge: ${job.id} round ${job.round} (${job.model}, interrupted)`); } catch { /* still save */ }
+    job.status = 'died';
+    J.saveJob(job);
+  }
+});
+
+// One worker turn + verification + receipts. Returns the compact result. Whatever goes wrong, the job ends in a terminal status.
+async function execute(job, prompt, action, opts) {
+  active.add(job);
+  try {
+    return await attempt(job, prompt, action, opts);
+  } catch (e) {
+    const res = { job: job.id, action, status: 'failed', provider: job.provider, model: job.model, mode: job.mode, round: job.round, error: J.cap(`agent-bridge error: ${e.message}`, 600), log: job.log };
+    res.next = nextHint(job, res);
+    job.status = 'failed';
+    job.last_result = res;
+    job.history.push({ round: job.round, action, provider: job.provider, model: job.model, status: 'failed', at: new Date().toISOString() });
+    J.saveJob(job);
+    return res;
+  } finally {
+    active.delete(job);
+  }
+}
+
+async function attempt(job, prompt, action, { session = null, summaryMax = SUMMARY_MAX, enrich } = {}) {
   job.round += 1;
   const q = await quotaCheck(job.provider, job.model);
   let w;
@@ -161,6 +206,7 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
   } else {
     job.status = 'running';
     job.pid = process.pid;
+    job.pid_started = Date.now();
     job.started_at = new Date().toISOString();
     J.saveJob(job);
     const watch = job.mode !== 'edit' && J.repoRoot(job.cwd || job.root);
@@ -177,7 +223,10 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
 
   let verify = null;
   if (job.mode === 'edit') {
-    if (job.verify && w.status === 'completed') verify = runVerify(job);
+    if (job.verify && w.status === 'completed') {
+      J.saveJob(job); // refresh 'updated': verification gets its own 15 minutes before the job looks stale
+      verify = await runVerify(job);
+    }
     J.commitAll(job.worktree, `agent-bridge: ${job.id} round ${job.round} (${job.model})`); // keep partial work too
   }
   const status = w.status === 'completed' && verify ? (verify.passed ? 'passed' : 'verify_failed') : w.status;
@@ -294,7 +343,7 @@ const commands = {
     if (o.json) return out({ agy: aq, cursor: cq });
     const lines = quotaLines(aq, cq);
 
-    const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
+    const running = J.allJobs().filter((j) => j.status === 'running' && !J.jobDied(j));
     lines.push('', `RUNNING JOBS (${running.length})`);
     for (const j of running) {
       lines.push(`  ${j.id}  ${`${j.provider}:${j.model}`.padEnd(34)} ${path.basename(j.root)}: ${j.task.replace(/\s+/g, ' ').slice(0, 50)}`);
@@ -437,7 +486,7 @@ const commands = {
         diff: r.diff_stat?.split('\n').at(-1)?.trim() || '', tokens: r.tokens ? r.tokens.in + r.tokens.out : null, sec: r.elapsed_sec,
       })),
       results,
-      next: 'Compare the diffs (diff_cmd of each), recommend one to the user, apply it, then cleanup the others.',
+      next: 'Compare the diffs (diff_cmd of each), recommend one to the user, apply it, then discard the others with cleanup <job> --force.',
     });
   },
 
@@ -472,16 +521,34 @@ Be concrete and factual, no filler. Output only the brief.`;
     const job = J.loadJob(rest[0] || die('which job?'));
     if (!job.worktree) die('read-only job: nothing to apply');
     if (job.status === 'running') die(`job ${job.id} is still running`);
-    const diff = J.run('git', ['-C', job.worktree, 'diff', '--binary', job.base, 'HEAD']).out;
-    if (!diff.trim()) die('the job made no changes');
-    // Plain apply touches only the working tree; fall back to a 3-way merge (which also stages) on conflicts.
-    let r = J.run('git', ['-C', job.root, 'apply', '--whitespace=nowarn'], { input: diff });
-    let how = 'applied to working tree (not staged, not committed)';
-    if (r.code !== 0) {
-      r = J.run('git', ['-C', job.root, 'apply', '--3way', '--whitespace=nowarn'], { input: diff });
-      how = 'applied with a 3-way merge (changes are staged; resolve any conflict markers)';
+    if (job.status === 'applied' && !o.force) die(`job ${job.id} is already applied (use --force to apply it again)`);
+    // Buffers end to end: decoding the diff as UTF-8 would corrupt files in other encodings.
+    const diff = J.run('git', ['-C', job.worktree, 'diff', '--binary', job.base, 'HEAD'], { encoding: 'buffer' }).out;
+    if (!diff.length) die('the job made no changes');
+    const gitApply = (flags, env = {}) => J.run('git', ['-C', job.root, 'apply', '--whitespace=nowarn', ...flags],
+      { input: diff, encoding: 'buffer', env: { ...process.env, ...env } });
+    // Plain apply touches only the working tree. If it would not apply, rehearse a 3-way merge against a throwaway
+    // copy of the index first (--3way --check exits 0 on conflicts), so conflict markers never reach the user's tree.
+    let r, how = 'applied to working tree (not staged, not committed)';
+    if (gitApply(['--check']).code === 0) r = gitApply([]);
+    else {
+      const tmpIndex = path.join(job.state_dir, `apply-${job.id}-${process.pid}.index`);
+      const env = { GIT_INDEX_FILE: tmpIndex };
+      let conflicts;
+      try {
+        fs.copyFileSync(path.resolve(job.root, J.git(job.root, 'rev-parse', '--git-path', 'index')), tmpIndex);
+        r = gitApply(['--3way', '--cached'], env);
+        conflicts = J.run('git', ['-C', job.root, 'ls-files', '-u', '-z'], { env: { ...process.env, ...env } }).out
+          .split('\0').filter(Boolean).map((l) => l.split('\t')[1]);
+      } finally { fs.rmSync(tmpIndex, { force: true }); }
+      if (r.code !== 0) {
+        die('could not apply: the changes conflict with your working tree (nothing was changed)',
+          { conflicts: [...new Set(conflicts)], detail: J.cap(String(r.err), 1500) });
+      }
+      r = gitApply(['--3way']);
+      how = 'applied with a 3-way merge (changes are staged, not committed)';
     }
-    if (r.code !== 0) die('could not apply: the changes conflict with your working tree', { detail: J.cap(r.err, 1500) });
+    if (r.code !== 0) die('could not apply: the changes conflict with your working tree', { detail: J.cap(String(r.err), 1500) });
     job.status = 'applied';
     J.saveJob(job);
     J.ledger({ kind: 'applied', job: job.id, origin_model: job.origin_model, model: job.model, round: job.round });
@@ -496,6 +563,9 @@ Be concrete and factual, no filler. Output only the brief.`;
     const done = [];
     for (const job of jobs) {
       if (job.status === 'running') continue;
+      if (job.worktree && !job.cleaned && job.status !== 'applied' && !o.force) {
+        die(`job ${job.id} is ${job.status}, not applied: cleanup deletes its worktree and branch, so its work would be lost. Apply it first, or use --force to discard it.`);
+      }
       if (job.worktree) J.removeWorktree(job.root, job);
       job.cleaned = true;
       J.saveJob(job);
@@ -524,7 +594,7 @@ Be concrete and factual, no filler. Output only the brief.`;
     if (typeof q?.cursor?.total_used_pct === 'number') {
       parts.push(`cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`);
     }
-    const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
+    const running = J.allJobs().filter((j) => j.status === 'running' && !J.jobDied(j));
     const short = (id) => id.replace(/^(claude|gemini)-(4-)?/, '').replace(/-medium/, '-med');
     for (const j of running.slice(0, 3)) {
       // progress() reads "12m · 7 tool calls · last: ... · thinking"; keep minutes, tool count and activity
@@ -545,7 +615,7 @@ Be concrete and factual, no filler. Output only the brief.`;
     }
     const root = J.repoRoot(path.resolve(o.cwd || process.cwd())) || path.resolve(o.cwd || process.cwd());
     const jobs = J.allJobs().filter((j) => o.all || j.root === root)
-      .map((j) => (j.status === 'running' && !J.pidAlive(j.pid) ? { ...j, status: 'died' } : j))
+      .map((j) => (J.jobDied(j) ? { ...j, status: 'died' } : j))
       .sort((a, b) => b.created.localeCompare(a.created)).slice(0, 25);
     if (!jobs.length) return out('no jobs yet');
     out(jobs.map((j) => `${j.id}  ${(j.status || 'unknown').padEnd(14)} ${`${j.provider}:${j.model}`.padEnd(40)} r${j.round}  ${j.cleaned ? 'cleaned ' : ''}${j.task.replace(/\s+/g, ' ').slice(0, 60)}${j.status === 'running' ? `\n             ${progress(j)}` : ''}`).join('\n'));

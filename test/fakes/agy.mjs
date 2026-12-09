@@ -24,6 +24,9 @@ if (prompt.includes('QUOTA_PLEASE')) { reply('ERROR', 'RESOURCE_EXHAUSTED: quota
 if (prompt.includes('READ-ONLY CODE REVIEW')) { reply('SUCCESS', '- [HIGH] math.mjs:1 — wrong operator — add(2,3) returns 6 — use +\\n- [LOW] math.mjs:1 — no docs — n/a — add a comment'); process.exit(0); }
 if (prompt.includes('PROJECT BRIEF that other coding agents')) { reply('SUCCESS', '# Brief\\n' + 'Run tests with node test.mjs. '.repeat(10)); process.exit(0); }
 if (prompt.startsWith('READ-ONLY')) { reply('SUCCESS', `answer from ${args[args.indexOf('--model') + 1]}`); process.exit(0); }
+if (prompt.includes('BREAK_GIT')) { fs.rmSync('.git'); reply('SUCCESS', 'broke the worktree'); process.exit(0); }
+if (prompt.includes('APPEND_PLEASE')) { fs.appendFileSync('math.mjs', '// worker\n'); reply('SUCCESS', 'appended'); process.exit(0); }
+if (prompt.includes('LATIN1_PLEASE')) { fs.appendFileSync('latin1.txt', Buffer.from('d\xe8s\n', 'latin1')); reply('SUCCESS', 'appended'); process.exit(0); }
 if (prompt.includes('FOLLOW-UP')) {
   fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');
   reply('SUCCESS', 'fixed the operator');
