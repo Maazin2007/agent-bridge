@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as J from '../lib/jobs.mjs';
 import { spawn } from 'node:child_process';
-import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf, live, killTree, exitHooks } from '../lib/workers.mjs';
+import { loadModels, resolveModel, runWorker, family, progress, progressInfo, defaultTimeout, effortOf, live, killTree, exitHooks } from '../lib/workers.mjs';
 import { agyQuota, cursorQuota, quotaCheck, findAgyPool, isAheadOfPace } from '../lib/quota.mjs';
 import { parseFindings, matchFindings, extractReport, REPORT_INSTRUCTIONS } from '../lib/text.mjs';
 
@@ -864,38 +864,79 @@ const commands = {
   },
 
   // Claude Code status bar: must be instant, so it reads cached quota and refreshes it in the background.
+  // Claude Code status bar. Runs every second on the user's machine and never reaches Claude's context: zero tokens.
+  // Line 1: all three budgets. Then one line per running job, and jobs that finished in the last minute.
   async statusline() {
-    // Claude Code pipes session info (id, transcript path, cost) to the status bar; keep it for `report`.
+    let input = {};
     if (!process.stdin.isTTY) {
-      try { recordClaudeSession(JSON.parse(fs.readFileSync(0, 'utf8') || '{}')); } catch { /* status bar must never fail */ }
+      try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); recordClaudeSession(input); } catch { /* never fail */ }
     }
     const q = J.readJson(QUOTA_CACHE);
     if (!q || Date.now() - q.at > QUOTA_TTL_MS) {
       spawn(process.execPath, [process.argv[1], 'quota', '--refresh-cache'], { stdio: 'ignore', detached: true }).unref();
     }
-    const parts = [];
-    // Each provider gets its own colored mark: agy = cyan ▲, cursor = magenta ◆.
-    const MARK = { agy: '\x1b[36m▲\x1b[0m', cursor: '\x1b[35m◆\x1b[0m' };
-    const pct = (left) => `${Math.round(left)}%${left < 20 ? ' ⚠' : ''}`;
-    const gem = findAgyPool(q?.agy?.pools, 'gemini')?.[1];
-    if (gem) parts.push(`${MARK.agy} agy wk ${gem.weekly ? pct(gem.weekly.remaining_pct) : '?'} 5h ${gem.five_hour ? pct(gem.five_hour.remaining_pct) : '?'}`);
-    if (typeof q?.cursor?.total_used_pct === 'number') {
-      const bolt = isAheadOfPace(q.cursor.pace) ? ' ⚡' : '';
-      parts.push(`${MARK.cursor} cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}${bolt}`);
-    }
-    const running = J.allJobs().filter((j) => j.status === 'running' && !J.jobDied(j));
+    const C = { reset: '\x1b[0m', dim: '\x1b[2m', red: '\x1b[31m', yellow: '\x1b[33m', green: '\x1b[32m', cyan: '\x1b[36m', magenta: '\x1b[35m', orange: '\x1b[38;5;208m' };
+    const paint = (c, t) => `${c}${t}${C.reset}`;
+    const MARK = { claude: paint(C.orange, '◉'), agy: paint(C.cyan, '▲'), cursor: paint(C.magenta, '◆') };
+    // Remaining capacity as a 5-step bar: green, yellow under 50%, red under 20%.
+    const meter = (left) => {
+      const n = Math.max(0, Math.min(5, Math.round(left / 20)));
+      const c = left < 20 ? C.red : left < 50 ? C.yellow : C.green;
+      return `${paint(c, '▰'.repeat(n) + '▱'.repeat(5 - n))} ${Math.round(left)}%${left < 20 ? paint(C.red, ' ⚠') : ''}`;
+    };
+    const clock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
     const short = (id) => id.replace(/^(claude|gemini)-(4-)?/, '').replace(/-medium/, '-med');
-    for (const j of running.slice(0, 3)) {
-      // progress() reads "12m · 7 tool calls · last: ... · thinking"; keep tool count and activity
-      const p = progress(j).split(' · ');
-      const tools = p.find((x) => /tool call/.test(x))?.split(' ')[0] ?? '0';
-      const act = p.includes('writing') ? ' ✍️' : p.includes('thinking') ? ' 💭' : '';
-      const sec = j.started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(j.started_at)) / 1000)) : 0;
-      const clock = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; // local clock, never asks the worker
-      parts.push(`${MARK[j.provider] || '▶'} ${short(j.model)} ${clock} 🔧${tools}${act}`);
+
+    const top = [];
+    const rl = input.rate_limits;
+    if (rl?.five_hour || input.context_window) {
+      let c = `${MARK.claude} claude`;
+      if (rl?.five_hour) c += ` 5h ${meter(100 - rl.five_hour.used_percentage)}`;
+      if (rl?.seven_day) c += ` wk ${Math.round(100 - rl.seven_day.used_percentage)}%`;
+      const u = input.context_window?.current_usage || {};
+      const ctx = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+      if (ctx) c += ` · ctx ${fmtTok(ctx)}${ctx > 200000 ? paint(C.yellow, ' ⚠ /compact') : ''}`;
+      const exp = input.prompt_cache?.expires_at;
+      if (exp) {
+        const m = Math.round((exp * 1000 - Date.now()) / 60000);
+        c += m > 0 ? ` · cache ${m}m` : paint(C.dim, ' · cache cold');
+      }
+      top.push(c);
     }
-    if (running.length > 3) parts.push(`+${running.length - 3} more`);
-    process.stdout.write(parts.length ? parts.join('  │  ') : 'agent-bridge: idle');
+    const gem = findAgyPool(q?.agy?.pools, 'gemini')?.[1];
+    if (gem) {
+      top.push(`${MARK.agy} agy 5h ${gem.five_hour ? meter(gem.five_hour.remaining_pct) : '?'} wk ${gem.weekly ? `${Math.round(gem.weekly.remaining_pct)}%` : '?'}`);
+    }
+    if (typeof q?.cursor?.total_used_pct === 'number') {
+      const pace = q.cursor.pace ? (isAheadOfPace(q.cursor.pace) ? paint(C.yellow, ' ⚡ahead') : paint(C.green, ' ✓pace')) : '';
+      top.push(`${MARK.cursor} cursor ${meter(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}${pace}`);
+    }
+    const lines = [top.length ? top.join('  │  ') : 'agent-bridge: idle'];
+
+    const jobs = J.allJobs();
+    const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+    const ICON = { thinking: '💭 thinking', writing: '✍️ writing', testing: '🧪 testing', tool: '🔧 working' };
+    const running = jobs.filter((j) => j.status === 'running' && !J.jobDied(j));
+    for (const j of running.slice(0, 4)) {
+      const p = progressInfo(j);
+      const frac = j.timeout ? p.sec / j.timeout : 0;
+      const n = Math.min(6, Math.round(frac * 6));
+      const bar = paint(frac > 0.8 ? C.red : frac > 0.5 ? C.yellow : C.green, '▰'.repeat(n) + '▱'.repeat(6 - n));
+      lines.push(`${SPIN[p.sec % SPIN.length]} ${MARK[j.provider] || '▶'} ${short(j.model).padEnd(17)} ${clock(p.sec)}/${clock(j.timeout || 0)} ${bar} 🔧${p.tools} ${ICON[p.activity] || '⏳ starting'}${p.last ? paint(C.dim, ` · ${p.last}`) : ''}`);
+    }
+    if (running.length > 4) lines.push(paint(C.dim, `  +${running.length - 4} more running`));
+
+    // Finished in the last 60 seconds: a short flash so completions are noticed.
+    const recent = jobs.filter((j) => j.status !== 'running' && j.last_result && j.started_at && Date.now() - Date.parse(j.updated) < 60000);
+    for (const j of recent.slice(0, 3)) {
+      const r = j.last_result;
+      const ok = ['passed', 'completed', 'applied'].includes(j.status);
+      const mark = ok ? paint(C.green, '✓') : j.status === 'cancelled' ? '⏹' : paint(C.red, '✗');
+      const what = r.findings !== undefined ? `${r.findings} findings` : r.changed_files ? `${r.changed_files.length} files` : '';
+      const ago = Math.round((Date.now() - Date.parse(j.updated)) / 1000);
+      lines.push(`${mark} ${MARK[j.provider] || '▶'} ${short(j.model).padEnd(17)} ${j.status}${what ? ` · ${what}` : ''} · took ${clock(r.elapsed_sec || 0)} ${paint(C.dim, `· ${ago}s ago`)}`);
+    }
+    process.stdout.write(lines.join('\n'));
   },
 
   async status() {
