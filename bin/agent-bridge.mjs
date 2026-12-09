@@ -353,6 +353,26 @@ function summaryAndReport(text, max) {
 
 // ---------- quota display ----------
 
+// Pixel icons, 4 pixel rows drawn as 2 text rows with half blocks (fg = top pixel, bg = bottom pixel).
+// '.' is transparent, so holes (Clawd's eyes) show the terminal background.
+function pixelArt(rows, pal) {
+  const out = [];
+  for (let y = 0; y < rows.length; y += 2) {
+    let s = '';
+    for (let x = 0; x < rows[y].length; x++) {
+      const t = pal[rows[y][x]], b = pal[rows[y + 1][x]];
+      s += t && b ? `\x1b[38;2;${t}m\x1b[48;2;${b}m▀\x1b[0m` : t ? `\x1b[38;2;${t}m▀\x1b[0m` : b ? `\x1b[38;2;${b}m▄\x1b[0m` : '\u2800'; // braille blank: a leading space could get trimmed
+    }
+    out.push(s);
+  }
+  return out;
+}
+const ICONS = {
+  claude: pixelArt([' ooooooo ', ' o ooo o ', 'ooooooooo', ' o o o o '], { o: '217;119;87' }),
+  agy: pixelArt(['  bbgg  ', ' bb  yy ', 'bb    rr', 'b      r'],
+    { b: '66;133;244', g: '52;168;83', y: '251;188;5', r: '234;67;53' }),
+  cursor: pixelArt(['  wwww  ', 'ggwwwwdd', 'ggggdddd', '  ggdd  '], { w: '230;230;230', g: '150;150;150', d: '80;80;80' }),
+};
 const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
 function untilOrSince(iso) {
   if (!iso) return '';
@@ -887,31 +907,38 @@ const commands = {
     const clock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
     const short = (id) => id.replace(/^(claude|gemini)-(4-)?/, '').replace(/-medium/, '-med');
 
-    const top = [];
+    // Header: each budget is a 2-row block, a pixel icon on the left and two rows of text.
+    const blocks = [];
     const rl = input.rate_limits;
     if (rl?.five_hour || input.context_window) {
-      let c = `${MARK.claude} claude`;
-      if (rl?.five_hour) c += ` 5h ${meter(100 - rl.five_hour.used_percentage)}`;
-      if (rl?.seven_day) c += ` wk ${Math.round(100 - rl.seven_day.used_percentage)}%`;
+      const a = `${paint(C.orange, 'claude')}${rl?.five_hour ? ` 5h ${meter(100 - rl.five_hour.used_percentage)}` : ''}`;
+      const b = [];
+      if (rl?.seven_day) b.push(`wk ${Math.round(100 - rl.seven_day.used_percentage)}%`);
       const u = input.context_window?.current_usage || {};
       const ctx = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
-      if (ctx) c += ` · ctx ${fmtTok(ctx)}${ctx > 200000 ? paint(C.yellow, ' ⚠ /compact') : ''}`;
+      if (ctx) b.push(`ctx ${fmtTok(ctx)}${ctx > 200000 ? paint(C.yellow, ' ⚠ /compact') : ''}`);
       const exp = input.prompt_cache?.expires_at;
       if (exp) {
         const m = Math.round((exp * 1000 - Date.now()) / 60000);
-        c += m > 0 ? ` · cache ${m}m` : paint(C.dim, ' · cache cold');
+        b.push(m > 0 ? `cache ${m}m` : paint(C.dim, 'cache cold'));
       }
-      top.push(c);
+      blocks.push([ICONS.claude, a, b.join(' · ')]);
     }
     const gem = findAgyPool(q?.agy?.pools, 'gemini')?.[1];
     if (gem) {
-      top.push(`${MARK.agy} agy 5h ${gem.five_hour ? meter(gem.five_hour.remaining_pct) : '?'} wk ${gem.weekly ? `${Math.round(gem.weekly.remaining_pct)}%` : '?'}`);
+      blocks.push([ICONS.agy, `${paint(C.cyan, 'agy')} 5h ${gem.five_hour ? meter(gem.five_hour.remaining_pct) : '?'}`,
+        `wk ${gem.weekly ? `${Math.round(gem.weekly.remaining_pct)}%` : '?'}`]);
     }
     if (typeof q?.cursor?.total_used_pct === 'number') {
-      const pace = q.cursor.pace ? (isAheadOfPace(q.cursor.pace) ? paint(C.yellow, ' ⚡ahead') : paint(C.green, ' ✓pace')) : '';
-      top.push(`${MARK.cursor} cursor ${meter(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}${pace}`);
+      const pace = q.cursor.pace ? (isAheadOfPace(q.cursor.pace) ? paint(C.yellow, '⚡ahead') : paint(C.green, '✓pace')) : '';
+      blocks.push([ICONS.cursor, `${paint(C.magenta, 'cursor')} ${meter(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`, pace]);
     }
-    const lines = [top.length ? top.join('  │  ') : 'agent-bridge: idle'];
+    const width = (t) => [...J.stripAnsi(t)].length;
+    const row = (i) => blocks.map(([icon, ...txt]) => {
+      const w = Math.max(...txt.map(width));
+      return `${icon[i]} ${txt[i]}${' '.repeat(w - width(txt[i]))}`;
+    }).join('    ').trimEnd();
+    const lines = blocks.length ? [row(0), row(1)] : ['agent-bridge: idle'];
 
     const jobs = J.allJobs();
     const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
