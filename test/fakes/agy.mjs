@@ -21,7 +21,19 @@ const reply = (status, response) => {
   process.stdout.write(`{"conversation_id":"${id}","status":"${status}","response":"${response}\n","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_tokens":400}}`);
 };
 
-if (prompt.includes('QUOTA_PLEASE')) { reply('ERROR', 'RESOURCE_EXHAUSTED: quota exceeded for Gemini models'); }
+if (prompt.startsWith('SYNC:')) {
+  fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\nexport const extra = 1;\n'); // resolved: keeps both sides
+  reply('SUCCESS', 'resolved the conflicts');
+}
+else if (prompt.includes('REPORT_PLEASE')) {
+  fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');
+  reply('SUCCESS', 'Fixed add.\\n```json\\n{\\"items\\":[{\\"id\\":\\"1\\",\\"done\\":true,\\"files\\":[\\"math.mjs\\"],\\"note\\":\\"used +\\"}],\\"tests\\":\\"node test.mjs passes\\",\\"concerns\\":[]}\\n```');
+}
+else if (prompt.includes('CHEAT_PLEASE')) {
+  fs.writeFileSync('test.mjs', 'console.log("always passes");\n'); // edits the locked acceptance test instead of fixing code
+  reply('SUCCESS', 'tests pass now');
+}
+else if (prompt.includes('QUOTA_PLEASE')) { reply('ERROR', 'RESOURCE_EXHAUSTED: quota exceeded for Gemini models'); }
 else if (prompt.includes('READ-ONLY CODE REVIEW')) {
   if (process.env.FAKE_COMMIT_IN_REVIEW) {
     fs.writeFileSync('sneaky.txt', 'committed by reviewer\n');

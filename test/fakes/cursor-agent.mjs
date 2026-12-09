@@ -21,6 +21,8 @@ if (prompt.includes('SLOW_PLEASE')) {
   await new Promise((r) => setTimeout(r, 30000)); // long enough to be cancelled
 }
 if (!prompt.startsWith('READ-ONLY')) fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');
-const text = prompt.startsWith('READ-ONLY') ? 'looks fine' : 'finished the work';
+const text = prompt.includes('READ-ONLY CODE REVIEW')
+  ? (process.env.FAKE_CURSOR_REVIEW || '1. **[HIGH]** math.mjs:2 — wrong operator — add(2,3) is 6 — use +\n2. [LOW] other.mjs:10 — unused var — n/a — remove it')
+  : prompt.startsWith('READ-ONLY') ? 'looks fine' : 'finished the work';
 emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
 emit({ type: 'result', subtype: 'success', is_error: false, result: text, usage: { inputTokens: 2000, outputTokens: 80, cacheReadTokens: 100 } });

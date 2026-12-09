@@ -347,7 +347,7 @@ test('cleanup refuses unapplied work; apply never leaves conflict markers and re
   assert.equal(savedJob(rewritten.job).status, 'completed');
 
   const ap = b('apply', appended.job);
-  assert.match(ap.result, /3-way merge/, JSON.stringify(ap));
+  assert.match(ap.result, /merged with your current changes/, JSON.stringify(ap));
   assert.equal(fs.readFileSync(path.join(dir, 'math.mjs'), 'utf8'), 'l1\nl2\nl3\nl4\nl5\nL6\nl7\nl8\n// worker\n');
   assert.match(b('apply', appended.job).error, /already applied/);
 
@@ -421,4 +421,113 @@ test('jobs never stay "running": verify timeout, internal error, killed bridge, 
   fs.writeFileSync(file, JSON.stringify({ ...killed, status: 'running', pid: process.pid, updated: new Date(Date.now() - (killed.timeout + 16 * 60) * 1000).toISOString() }));
   assert.equal(bridgeIn(dir, ['status', killed.id]).status, 'died');
   assert.match(sh(process.execPath, [CLI, 'status'], dir).stdout, new RegExp(`${killed.id}\\s+died`));
+});
+
+// ---------- orchestration features ----------
+
+test('text helpers: findings, consensus, structured report', async () => {
+  const { parseFindings, matchFindings, extractReport } = await import('../lib/text.mjs');
+  const a = parseFindings('intro\n1. **[HIGH] [lib/a.mjs:10](file:///x)** — bad\n   - detail\n\n- [LOW] b.mjs:3 — nit\n---\nSummary: done');
+  assert.deepEqual(a.map((f) => [f.n, f.severity, f.file, f.line]), [[1, 'HIGH', 'lib/a.mjs', 10], [2, 'LOW', 'b.mjs', 3]]);
+  assert.match(a[0].text, /detail/);
+  const b = parseFindings('- [MED] `src/lib/a.mjs:12` — same bug\n- [LOW] c.mjs:1 — other');
+  const c = matchFindings(a, b);
+  assert.equal(c.agreed.length, 1);
+  assert.deepEqual([c.onlyA.length, c.onlyB.length], [1, 1]);
+  const r = extractReport('did it\n```json\n{"items":[{"id":"1","done":true}],"tests":"ok","concerns":[]}\n```');
+  assert.equal(r.report.items[0].id, '1');
+  assert.equal(r.text, 'did it');
+  assert.equal(extractReport('no block').report, null);
+});
+
+test('locked acceptance tests are restored before verification, so cheating fails', () => {
+  const dir = mkRepo('repo-lock', { 'math.mjs': 'export const add = (a, b) => a - b;\n' });
+  fs.writeFileSync(path.join(dir, 'test.mjs'), "import { add } from './math.mjs';\nif (add(2, 3) !== 5) process.exit(1);\n"); // Claude's new test, uncommitted
+  const r = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', '--lock', 'test.mjs', '--verify', 'node test.mjs', 'CHEAT_PLEASE']);
+  assert.equal(r.status, 'verify_failed', JSON.stringify(r));
+  assert.deepEqual(r.locked_restored, ['test.mjs']);
+  assert.match(r.warning, /changed locked files/);
+  assert.deepEqual(r.changed_files, [], 'the edit to the locked test is not part of the diff');
+  assert.match(bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', '--lock', 'nope.mjs', 'x']).error, /--lock paths not found: nope.mjs/);
+});
+
+test('--from/--items hands a worker exactly the chosen findings; edit jobs return a structured report', () => {
+  const dir = mkRepo('repo-from', { 'math.mjs': 'export const add = (a, b) => a - b;\n', 'test.mjs': "import { add } from './math.mjs';\nif (add(2, 3) !== 5) process.exit(1);\n" });
+  fs.appendFileSync(path.join(dir, 'math.mjs'), '// wip\n');
+  const rv = bridgeIn(dir, ['review', '--model', 'neon high']);
+  assert.equal(rv.findings, 2, JSON.stringify(rv));
+  const r = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', '--verify', 'node test.mjs', '--from', rv.job, '--items', '2', 'REPORT_PLEASE fix the listed item']);
+  assert.equal(r.status, 'passed', JSON.stringify(r));
+  assert.deepEqual(r.report.items.map((i) => i.id), ['1']);
+  assert.doesNotMatch(r.summary, /```json/);
+  const log = fs.readFileSync(r.log, 'utf8');
+  assert.match(log, /ITEM 2:\n {2}\| - \[LOW\] math\.mjs:1 — no docs/);
+  assert.doesNotMatch(log, /ITEM 1:/);
+  assert.match(log, /final fenced block/, 'edit prompts ask for the structured report');
+  assert.match(bridgeIn(dir, ['run', '--model', 'hydrogen low', '--from', rv.job, '--items', '9', 'x']).error, /no findings numbered 9/);
+});
+
+test('overlapping jobs are flagged; sync merges current code and the same worker resolves conflicts', () => {
+  const dir = mkRepo('repo-sync', { 'math.mjs': 'export const add = (a, b) => a - b;\n' });
+  const a = bridgeIn(dir, ['run', '--model', 'cursor fable 5.2 high', '--edit', 'fix add']); // writes a + b
+  const b = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', 'make add multiply']); // writes a * b
+  assert.deepEqual(b.overlaps, [{ job: a.job, files: ['math.mjs'] }], JSON.stringify(b));
+  assert.match(bridgeIn(dir, ['apply', a.job]).result, /not staged/);
+  const conflict = bridgeIn(dir, ['apply', b.job]);
+  assert.match(conflict.next, /agent-bridge sync/);
+
+  const s = bridgeIn(dir, ['sync', b.job]);
+  assert.equal(s.status, 'completed', JSON.stringify(s));
+  assert.deepEqual(s.conflicts, ['math.mjs']);
+  assert.match(s.resolution_cmd, /-- 'math\.mjs'$/);
+  assert.equal(s.warning, undefined, 'no conflict markers left');
+  const log = fs.readFileSync(s.log, 'utf8');
+  assert.match(log, /resume /, 'conflicts went back to the same worker session');
+  assert.deepEqual(s.changed_files, ['math.mjs']);
+  assert.match(bridgeIn(dir, ['apply', b.job]).result, /not staged/, 'applies cleanly on top of the accepted work');
+  assert.equal(fs.readFileSync(path.join(dir, 'math.mjs'), 'utf8'), 'export const add = (a, b) => a + b;\nexport const extra = 1;\n');
+  assert.equal(bridgeIn(dir, ['sync', b.job]).error !== undefined, true, 'applied jobs are not synced');
+
+  const c = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', 'APPEND_PLEASE']);
+  assert.equal(bridgeIn(dir, ['sync', c.job]).sync, 'already up to date');
+  fs.writeFileSync(path.join(dir, 'other.txt'), 'new\n');
+  const c2 = bridgeIn(dir, ['sync', c.job]);
+  assert.deepEqual([c2.status, c2.conflicts], ['completed', []], JSON.stringify(c2));
+});
+
+test('two reviewers cross-check: agreed vs single-reviewer findings', () => {
+  const dir = mkRepo('repo-consensus', { 'math.mjs': 'export const add = (a, b) => a - b;\n' });
+  fs.writeFileSync(path.join(dir, 'math.mjs'), 'export const add = (a, b) => a * b;\n');
+  const r = bridgeIn(dir, ['review', '--model', 'neon high', '--model', 'cursor grok 4.7 medium']);
+  assert.equal(r.reviews.length, 2, JSON.stringify(r));
+  assert.equal(r.agreed.length, 1);
+  assert.equal(r['only_gemini-4-neon-high'].length, 1);
+  assert.equal(r['only_grok-4.7-medium'].length, 1);
+  assert.match(r['only_grok-4.7-medium'][0], /other\.mjs:10/);
+  assert.ok(r.reviews.every((x) => fs.existsSync(x.output)));
+});
+
+test('config brief_model writes the brief automatically once; report measures Claude tokens', () => {
+  const home = path.join(tmp, 'home-auto');
+  const env = { AGENT_BRIDGE_HOME: home };
+  const dir = mkRepo('repo-auto', { 'a.txt': 'a\n' });
+  assert.equal(bridgeIn(dir, ['config', 'brief_model', 'hydrogen low'], env).brief_model, 'hydrogen low');
+  const r1 = bridgeIn(dir, ['run', '--model', 'hydrogen low', 'question'], env);
+  assert.equal(r1.auto_brief?.status, 'completed', JSON.stringify(r1));
+  assert.equal(r1.brief, 'fresh');
+  assert.equal(bridgeIn(dir, ['run', '--model', 'hydrogen low', 'q2'], env).auto_brief, undefined);
+  assert.equal(bridgeIn(dir, ['config', 'brief_model', ''], env).brief_model, null);
+
+  const transcript = path.join(tmp, 'transcript.jsonl');
+  const now = new Date().toISOString();
+  fs.writeFileSync(transcript, [
+    { timestamp: now, message: { id: 'm1', usage: { input_tokens: 100, cache_creation_input_tokens: 50, cache_read_input_tokens: 1000, output_tokens: 20 } } },
+    { timestamp: now, message: { id: 'm1', usage: { input_tokens: 100, cache_creation_input_tokens: 50, cache_read_input_tokens: 1000, output_tokens: 30 } } },
+    { timestamp: now, message: { id: 'm2', usage: { input_tokens: 10, output_tokens: 5 } } },
+  ].map((x) => JSON.stringify(x)).join('\n'));
+  const sl = spawnSync(process.execPath, [CLI, 'statusline'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, input: JSON.stringify({ session_id: 'sess1', transcript_path: transcript }) });
+  assert.equal(sl.status, 0, sl.stderr);
+  const rep = sh(process.execPath, [CLI, 'report'], dir, env).stdout;
+  assert.match(rep, /CLAUDE \(measured from 1 Claude Code session transcript/, rep);
+  assert.match(rep, /input 110 · cache writes 50 · cache reads 1\.0k · output 35/, 'streamed duplicates counted once');
 });

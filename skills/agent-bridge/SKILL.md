@@ -26,25 +26,30 @@ The CLI is `agent-bridge` (source: `bin/agent-bridge.mjs` in this plugin). Every
    macOS notification when each job ends.
 7. Mention `privacy` notes (non-zero-data-retention models) before sending private code to such a model the first time.
 
-## Workflow for a coding task
+## Workflow for a coding task (test-first: spend Claude tokens on the spec, not on reading code)
 
-```
-agent-bridge run --model "<model>" --edit --verify "<test command>" "<task: goal, files, constraints, done-criteria>"
-```
-- Write the task like a spec: what to change, where, what must stay unchanged, how to know it is done.
-- Always pass `--verify` when the repo has a test/build/lint command. The bridge re-runs it itself after the worker.
-- The worktree starts from the user's current code, uncommitted changes included. Their working tree is never touched until `apply`.
-
-Then, on the result:
-- `passed` / `completed`: run `diff_cmd` and review the diff yourself (correctness, scope creep, style).
-  - Good → summarize for the user → `agent-bridge apply <job>` → `agent-bridge cleanup <job>`.
-  - Problems → `agent-bridge fix <job> "<specific notes: file:line, what is wrong, what to do>"`.
-    This resumes the SAME worker session, so it keeps its context. Send only what changed, not the whole task again.
-- `verify_failed`: read `verify.output_tail` + the diff, then `fix` with a pointed note.
-- After 3 rounds `fix` refuses. Stop and ask the user (they can approve `--force`, a handoff, or doing it yourself).
-- `quota_exceeded` / `timeout` / `failed` / `died`: the partial work is kept. Offer
-  `agent-bridge handoff <job> --model "<other model>"`. The new model gets the task, the last message and the diff so far.
-- `auth_failed`: tell the user to log in (`agy`, or `cursor-agent login`).
+1. **Define "done" as tests.** Write small failing acceptance tests yourself (in the repo, uncommitted is fine) that
+   pin the behavior. This is the highest-value use of Claude tokens: a runnable spec replaces most line-by-line review.
+   Skip only for changes that cannot be tested (docs, config); then write a precise prose spec.
+2. **Delegate with the tests locked:**
+   ```
+   agent-bridge run --model "<m>" --edit --lock <test files> --verify "<test command>" "<numbered task list>"
+   ```
+   - Number the task items; the worker's structured `report` answers per item.
+   - `--lock` restores those files if the worker edits them (it cannot pass by weakening your tests).
+   - To act on an earlier review or analysis, pass `--from <job> [--items 1,4]` instead of retyping it.
+   - Split parallel jobs **by file**, not by topic. If results show `overlaps`, apply one, then `sync` the other.
+   - The worktree is a snapshot of the user's current code (uncommitted and other applied jobs included).
+3. **Review cheaply:** read `report` (per-item done/notes/concerns) and `verify`. Then read the diff of the
+   non-test files only, focusing on items with concerns and anything outside the task's scope. Skim; the tests carry correctness.
+4. **Close:** good → `apply` → `cleanup`. Problems → `fix <job> "<file:line, what is wrong, what to do>"` (same session,
+   keeps its context; send only the delta). `verify_failed` → read `verify.output_tail`, then `fix`.
+   - `apply` refuses on conflicts without touching anything and says to `sync`: the SAME worker merges the current code
+     and resolves conflicts, tests re-run (other jobs' locked tests included), and you read only `resolution_cmd`.
+   - After 3 rounds `fix` refuses: ask the user (`--force`, a handoff, or doing it yourself).
+   - `quota_exceeded` / `timeout` / `failed` / `died` / `cancelled`: work is kept; offer `handoff <job> --model "<other>"`.
+   - `auth_failed`: tell the user to log in (`agy`, or `cursor-agent login`).
+   - Discard unwanted jobs with `cleanup <job> --force` (cleanup refuses unapplied work otherwise).
 
 ## Read-only work
 
@@ -56,6 +61,8 @@ group overlapping points, credit which model found what, flag disagreements, and
 ## Cross-family review
 
 `agent-bridge review <job> --model "<m>" [--focus bugs|security|architecture|adversarial]`
+- **Two `--model` flags** (different families) review in parallel and cross-check: `agreed` findings are very likely
+  real (spot-check one); verify only the `only_<model>` ones yourself. Full texts are in each review's `output` file.
 - Prefer a reviewer from a different family than the author (the result warns if not).
 - A cheaper model is fine for `bugs`/`security`; use an equal or stronger one for `architecture`.
 - Verify every finding against the code yourself before acting on it. Then record how many held up:
@@ -69,13 +76,17 @@ recommend one with reasons, `apply` the winner, `cleanup` it, and `cleanup <job>
 
 ## Project brief
 
+If the user agrees, set it once: `agent-bridge config brief_model "<cheap model>"`. Then a missing or stale brief is
+written automatically before jobs (result field `auto_brief`).
+
+
 `agent-bridge brief --model "<cheap model, e.g. neon medium>"` writes a shared brief (layout, commands, conventions)
 that every later job in this repo starts from, saving each worker from re-exploring. Job results show
 `brief: none|fresh|stale`. When `none` or `stale` and the user is about to delegate several tasks, suggest writing/refreshing it.
 
 ## Receipts
 
-- `agent-bridge report [--days 7]`: tokens the workers burned vs what Claude read, per-model scorecard
+- `agent-bridge report [--days 7]`: worker tokens vs Claude's tokens measured from session transcripts, per-model scorecard
   (first-try pass rate, rounds, tokens per job, applied), reviewer precision, and both quotas. Show it when asked
   "how much did we save", "which model is best", or at the end of a big delegated session.
 - `agent-bridge status [job]` lists jobs or re-shows one result. `agent-bridge models [filter]` lists models.

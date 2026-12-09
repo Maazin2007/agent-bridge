@@ -8,6 +8,7 @@ import * as J from '../lib/jobs.mjs';
 import { spawn } from 'node:child_process';
 import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf, live, killTree, exitHooks } from '../lib/workers.mjs';
 import { agyQuota, cursorQuota, quotaCheck, findAgyPool } from '../lib/quota.mjs';
+import { parseFindings, matchFindings, extractReport, REPORT_INSTRUCTIONS } from '../lib/text.mjs';
 
 const MAX_ROUNDS = 3;
 const SUMMARY_MAX = 4000;
@@ -24,10 +25,16 @@ const HELP = `agent-bridge <command> [options]
   run --model "<m>" [--edit] [--verify "<cmd>"] "<task>"
                                        read-only by default; --edit works in an isolated worktree.
                                        Read-only with several --model: all answer in parallel
+      --lock <path>                    (edit) files the worker must not change, e.g. acceptance tests you wrote;
+                                       restored before verification if it does
+      --from <job> [--items 1,3]       attach an earlier job's output (or just those numbered findings)
   fix <job> "<notes>" [--force]        resume the SAME worker session with notes / failing checks
   handoff <job> --model "<m>" ["<notes>"]  continue a stopped job with another model, keeping its work
   review [<job>] --model "<m>" [--focus bugs|security|architecture|adversarial]
-                                       read-only review of a job's diff (or the working tree)
+                                       read-only review of a job's diff (or the working tree);
+                                       two --model flags: both review in parallel, findings cross-checked
+  sync <job>                           merge your current code (incl. other applied jobs) into the job;
+                                       conflicts go back to the same worker, then tests re-run
   mark <review-job> --confirmed <n>    record how many review findings held up (scorecard)
   bakeoff --model "<a>" --model "<b>" [--verify "<cmd>"] "<task>"
   brief --model "<m>" [--force]        write/refresh the shared project brief
@@ -37,7 +44,8 @@ const HELP = `agent-bridge <command> [options]
   status [<job>] [--all]               list jobs (with live progress), or show one job
   cancel <job>                         stop a running worker; partial work is kept
   statusline                           one-line summary for Claude Code's status bar
-  report [--days 7]                    savings, scorecard and quota
+  report [--days 7]                    savings (incl. measured Claude tokens), scorecard and quota
+  config [<key> [<value>]]             settings, e.g. config brief_model "neon medium" (auto project brief)
 
   common: --provider agy|cursor  --cwd <dir>  --timeout <sec; default by effort: low 5m, medium 10m, high 20m, xhigh 25m, max 30m>  --no-brief`;
 
@@ -50,7 +58,8 @@ try {
       edit: { type: 'boolean' }, verify: { type: 'string' }, timeout: { type: 'string' },
       cwd: { type: 'string' }, focus: { type: 'string' }, force: { type: 'boolean' },
       'no-brief': { type: 'boolean' }, confirmed: { type: 'string' }, refresh: { type: 'boolean' },
-      days: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' }, 'refresh-cache': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      days: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' }, 'refresh-cache': { type: 'boolean' },
+      lock: { type: 'string', multiple: true }, from: { type: 'string', multiple: true }, items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
     },
   }));
 } catch (e) { console.log(JSON.stringify({ error: e.message })); process.exit(2); }
@@ -102,14 +111,31 @@ function editRules(job) {
     job.verify ? `Before you finish, run \`${job.verify}\` and make it pass. If you cannot, say exactly what still fails.`
       : 'If the project has tests for what you touched, run them.'].join('\n');
 }
-function taskPrompt(job, brief) {
+// Edit jobs end with a machine-readable checklist (lib/text.mjs) so Claude reviews items, not transcripts.
+const finish = (job) => (job.mode === 'edit' ? REPORT_INSTRUCTIONS : FINISH);
+function taskPrompt(job, brief, context) {
   return [
     job.mode === 'readonly' && 'READ-ONLY: do not create, modify or delete any files. Investigate and answer.',
     brief && `PROJECT BRIEF (written earlier by another agent; if it disagrees with the code, trust the code):\n${brief}`,
+    context && `CONTEXT FROM EARLIER JOBS (selected by Claude; act on this):\n${context}`,
     `TASK:\n${job.task}`,
     job.mode === 'edit' && editRules(job),
-    FINISH,
+    finish(job),
   ].filter(Boolean).join('\n\n');
+}
+
+// --from <job> [--items 1,3]: hand a worker an earlier job's full output, or just some of its numbered findings.
+function contextFromJobs() {
+  if (!o.from?.length) { if (o.items) die('--items needs --from <job>'); return ''; }
+  const wanted = o.items ? o.items.split(',').map((x) => Number(x.trim())).filter(Boolean) : null;
+  return o.from.map((id) => {
+    const src = J.loadJob(id);
+    const text = J.readOutput(src);
+    if (!wanted) return `FROM JOB ${id} (${src.model}):\n${headCap(text, 30000, 'see the job output')}`;
+    const picked = parseFindings(text).filter((f) => wanted.includes(f.n));
+    if (!picked.length) die(`job ${id} has no findings numbered ${o.items}`);
+    return `FROM JOB ${id} (${src.model}), items ${wanted.join(', ')}:\n${picked.map((f) => `ITEM ${f.n}:\n${f.text}`).join('\n\n')}`;
+  }).join('\n\n');
 }
 
 // ---------- jobs ----------
@@ -129,7 +155,12 @@ function newJob({ task, model, mode, briefed = true }) {
     verify: o.verify || null, timeout: posNumber('timeout', defaultTimeout(model.id)),
     log: path.join(dir, 'logs', `${id}.log`), created: new Date().toISOString(), round: 0, history: [],
   };
-  if (mode === 'edit') Object.assign(job, J.createWorktree(root, dir, id));
+  if (mode === 'edit') {
+    Object.assign(job, J.createWorktree(root, dir, id));
+    job.locked = (o.lock || []).map((p) => path.relative(root, path.resolve(cwd, p)));
+    const missing = job.locked.filter((p) => !fs.existsSync(path.join(job.worktree, p)));
+    if (missing.length) { J.removeWorktree(root, job); die(`--lock paths not found: ${missing.join(', ')}`); }
+  }
   const b = briefed && !o['no-brief'] ? briefState(dir, root) : { status: 'skipped' };
   job.brief_status = b.status;
   J.saveJob(job);
@@ -157,6 +188,25 @@ function runVerify(job) {
     child.on('error', (e) => { output += `could not run the check: ${e.message}\n`; finish(-1); });
     child.on('close', (code) => finish(code));
   });
+}
+
+// Workers sometimes "fix" a failing test by editing it. Locked files are put back before verification.
+function restoreLocked(job) {
+  if (!job.locked?.length) return [];
+  const changed = J.git(job.worktree, 'diff', '--name-only', job.base, '--', ...job.locked).split('\n').filter(Boolean);
+  const added = J.git(job.worktree, 'ls-files', '--others', '--exclude-standard', '--', ...job.locked).split('\n').filter(Boolean);
+  if (changed.length) J.git(job.worktree, 'checkout', job.base, '--', ...changed);
+  for (const f of added) fs.rmSync(path.join(job.worktree, f), { force: true });
+  return [...changed, ...added];
+}
+
+// Other unapplied edit jobs in this repo that changed some of the same files.
+function overlaps(job, files) {
+  if (!files?.length) return [];
+  return J.allJobs()
+    .filter((j) => j.id !== job.id && j.root === job.root && j.worktree && !j.cleaned && j.status !== 'applied' && j.last_result?.changed_files)
+    .map((j) => ({ job: j.id, files: j.last_result.changed_files.filter((f) => files.includes(f)) }))
+    .filter((x) => x.files.length);
 }
 
 function nextHint(job, res) {
@@ -228,8 +278,10 @@ async function attempt(job, prompt, action, { session = null, summaryMax = SUMMA
     }
   }
 
-  let verify = null;
+  J.saveOutput(job, w.text);
+  let verify = null, restored = [];
   if (job.mode === 'edit') {
+    restored = restoreLocked(job);
     if (job.verify && w.status === 'completed') {
       J.saveJob(job); // refresh 'updated': verification gets its own 15 minutes before the job looks stale
       verify = await runVerify(job);
@@ -240,7 +292,7 @@ async function attempt(job, prompt, action, { session = null, summaryMax = SUMMA
 
   const res = {
     job: job.id, action, status, provider: job.provider, model: job.model, mode: job.mode, round: job.round,
-    elapsed_sec: w.elapsed_sec, summary: J.cap(w.text, summaryMax),
+    elapsed_sec: w.elapsed_sec, ...summaryAndReport(w.text, summaryMax),
     ...(status !== 'completed' && status !== 'passed' && w.error ? { error: J.cap(w.error, 600) } : {}),
     ...(verify ? { verify } : {}),
   };
@@ -250,6 +302,11 @@ async function attempt(job, prompt, action, { session = null, summaryMax = SUMMA
     });
   }
   if (w.readonly_violation) addWarning(res, w.readonly_violation);
+  if (restored.length) { res.locked_restored = restored; addWarning(res, `the worker changed locked files (${restored.join(', ')}); they were restored before verification`); }
+  if (job.mode === 'edit') {
+    const ov = overlaps(job, res.changed_files);
+    if (ov.length) { res.overlaps = ov; addWarning(res, `changes the same files as ${ov.map((x) => x.job).join(', ')}: apply one, then \`agent-bridge sync\` the other`); }
+  }
   if (q.warning || q.info) res.quota = q.warning ? `WARNING: ${q.warning}` : q.info;
   if (/NO ZDR/i.test(job.label || '')) res.privacy = 'this model is not zero-data-retention: the provider may keep the code it saw';
   if (job.brief_status && job.brief_status !== 'skipped' && action !== 'brief') res.brief = job.brief_status;
@@ -269,6 +326,11 @@ async function attempt(job, prompt, action, { session = null, summaryMax = SUMMA
   });
   notify(job, res);
   return res;
+}
+
+function summaryAndReport(text, max) {
+  const { report, text: rest } = extractReport(text);
+  return { summary: J.cap(rest, max), ...(report ? { report } : {}) };
 }
 
 // ---------- quota display ----------
@@ -330,6 +392,79 @@ async function freshQuota() {
   return q;
 }
 
+// Writes the shared project brief with a read-only worker. Saved from the full reply, never a truncated summary.
+async function makeBrief(m) {
+  const { job } = newJob({ task: 'write the project brief', model: m, mode: 'readonly', briefed: false });
+  job.cwd = job.root;
+  const prompt = `READ-ONLY. Explore this repository and write a PROJECT BRIEF that other coding agents will read before working here.
+Markdown, at most ~120 lines. Cover:
+- what the project is and does
+- tech stack and key versions
+- layout: the important directories/files and what lives where
+- exact commands to install, build, run, test and lint
+- conventions: style, patterns, naming, error handling
+- gotchas and things not to touch
+Be concrete and factual, no filler. Output only the brief.`;
+  let fullText = '';
+  const res = await execute(job, prompt, 'brief', {
+    summaryMax: 12000,
+    enrich: (w) => { fullText = J.stripAnsi(w.text || '').trim(); },
+  });
+  if (res.status === 'completed' && fullText.length > 200 && !fullText.startsWith('[truncated')) {
+    fs.writeFileSync(path.join(job.state_dir, 'brief.md'), fullText + '\n');
+    J.writeJson(path.join(job.state_dir, 'brief.json'), { commit: J.tryGit(job.root, 'rev-parse', 'HEAD'), created: new Date().toISOString(), model: m.id });
+    res.brief_path = path.join(job.state_dir, 'brief.md');
+    res.summary = `${fullText.split('\n').slice(0, 8).join('\n')}\n[... saved to brief_path]`;
+  }
+  return res;
+}
+
+// With `config brief_model` set, a missing or stale brief is written automatically before the job.
+async function ensureBrief() {
+  const model = J.readConfig().brief_model;
+  if (!model || o['no-brief']) return null;
+  const cwd = path.resolve(o.cwd || process.cwd());
+  const root = J.repoRoot(cwd) || cwd;
+  if (briefState(J.stateDir(root), root).status === 'fresh') return null;
+  const res = await makeBrief(pickModel(model));
+  return { job: res.job, status: res.status, ...(res.brief_path ? { brief_path: res.brief_path } : {}) };
+}
+
+// ---------- Claude's own usage ----------
+
+const SESSIONS_DIR = path.join(J.HOME, 'claude-sessions');
+function recordClaudeSession(input) {
+  if (!input?.session_id || !input.transcript_path) return;
+  const file = path.join(SESSIONS_DIR, `${input.session_id}.json`);
+  const prev = J.readJson(file);
+  if (prev && Date.now() - Date.parse(prev.updated) < 60000) return; // at most once a minute
+  J.writeJson(file, { session_id: input.session_id, transcript_path: input.transcript_path, cwd: input.workspace?.current_dir || input.cwd || null, updated: new Date().toISOString() });
+}
+
+// Exact token counts from Claude Code's transcripts for sessions seen by the status bar.
+function claudeUsage(since) {
+  if (!fs.existsSync(SESSIONS_DIR)) return null;
+  const t = { sessions: 0, in: 0, cache_write: 0, cache_read: 0, out: 0 };
+  for (const f of fs.readdirSync(SESSIONS_DIR)) {
+    const sess = J.readJson(path.join(SESSIONS_DIR, f));
+    if (!sess || sess.updated < since || !fs.existsSync(sess.transcript_path)) continue;
+    t.sessions++;
+    const byMessage = new Map(); // a message can be logged more than once while streaming
+    for (const line of fs.readFileSync(sess.transcript_path, 'utf8').split('\n')) {
+      if (!line.includes('"usage"')) continue;
+      let e; try { e = JSON.parse(line); } catch { continue; }
+      const u = e.message?.usage;
+      if (!u || (e.timestamp && e.timestamp < since)) continue;
+      byMessage.set(e.message.id || e.uuid, u);
+    }
+    for (const u of byMessage.values()) {
+      t.in += u.input_tokens || 0; t.cache_write += u.cache_creation_input_tokens || 0;
+      t.cache_read += u.cache_read_input_tokens || 0; t.out += u.output_tokens || 0;
+    }
+  }
+  return t.sessions ? t : null;
+}
+
 // ---------- commands ----------
 
 const commands = {
@@ -370,14 +505,17 @@ const commands = {
   async run() {
     const task = rest.join(' ').trim() || die('give the task as the last argument');
     const models = (o.model || [undefined]).map(pickModel);
+    if (models.length > 1 && o.edit) die('several models editing the same task is a bakeoff: use agent-bridge bakeoff');
+    const context = contextFromJobs();
+    const autoBrief = await ensureBrief();
     if (models.length > 1) {
-      if (o.edit) die('several models editing the same task is a bakeoff: use agent-bridge bakeoff');
       const jobs = models.map((model) => newJob({ task, model, mode: 'readonly' }));
-      const results = await Promise.all(jobs.map(({ job, brief }) => execute(job, taskPrompt(job, brief), 'run', { summaryMax: 12000 })));
-      return out({ results, next: 'Merge the answers for the user: group overlapping points, credit which model found what, flag disagreements, verify claims against the code.' });
+      const results = await Promise.all(jobs.map(({ job, brief }) => execute(job, taskPrompt(job, brief, context), 'run', { summaryMax: 12000 })));
+      return out({ results, ...(autoBrief ? { auto_brief: autoBrief } : {}), next: 'Merge the answers for the user: group overlapping points, credit which model found what, flag disagreements, verify claims against the code.' });
     }
     const { job, brief } = newJob({ task, model: models[0], mode: o.edit ? 'edit' : 'readonly' });
-    out(await execute(job, taskPrompt(job, brief), 'run', { summaryMax: job.mode === 'edit' ? SUMMARY_MAX : 12000 }));
+    const res = await execute(job, taskPrompt(job, brief, context), 'run', { summaryMax: job.mode === 'edit' ? SUMMARY_MAX : 12000 });
+    out(autoBrief ? { ...res, auto_brief: autoBrief } : res);
   },
 
   async fix() {
@@ -394,7 +532,7 @@ const commands = {
       notes && `NOTES FROM THE REVIEWER:\n${notes}`,
       last && !last.passed && `The check \`${last.cmd}\` failed:\n${last.output_tail}`,
       job.mode === 'edit' && editRules(job),
-      FINISH,
+      finish(job),
     ].filter(Boolean).join('\n\n');
     out(await execute(job, prompt, 'fix', { session: job.session_id }));
   },
@@ -422,7 +560,7 @@ const commands = {
       notes && `NOTES:\n${notes}`,
       'Continue from the current state of the files and finish the task.',
       job.mode === 'edit' && editRules(job),
-      FINISH,
+      finish(job),
     ].filter(Boolean).join('\n\n');
     Object.assign(job, { provider: m.provider, model: m.id, label: m.label, session_id: null });
     out(await execute(job, prompt, 'handoff'));
@@ -430,7 +568,8 @@ const commands = {
 
   async review() {
     const target = rest[0] ? J.loadJob(rest[0]) : null;
-    const m = pickModel(o.model?.[0]);
+    const models = (o.model || [undefined]).map(pickModel);
+    if (models.length > 2) die('review takes one model, or two to cross-check each other');
     const focus = o.focus || 'bugs';
     const FOCUS = {
       bugs: 'correctness: wrong logic, missed edge cases, broken error handling, regressions',
@@ -457,8 +596,6 @@ const commands = {
     }
     if (!diff.trim()) die('nothing to review: the diff is empty');
     o.cwd = target ? target.root : cwd; // file the review under the real repo, not the worktree path
-    const { job } = newJob({ task: `review (${focus}) of ${target ? target.id : 'working tree'}`, model: m, mode: 'readonly', briefed: false });
-    Object.assign(job, { mode: 'review', cwd, target: target?.id || null, reviewed_model: target?.model || null });
     const prompt = [
       'READ-ONLY CODE REVIEW. Do not modify any files. You may read files in this workspace for context.',
       `Focus on ${FOCUS[focus]}.`,
@@ -466,19 +603,38 @@ const commands = {
       'If you find nothing significant, reply exactly: No significant issues found.',
       `DIFF:\n${headCap(diff, DIFF_MAX, 'diff too long; read the remaining changed files directly')}`,
     ].join('\n\n');
-    out(await execute(job, prompt, 'review', {
-      summaryMax: 6000,
-      enrich: (w, res) => {
-        const findings = (w.text.match(/^\s*(?:[-*]|\d+[.)])?\s*(?:\*\*)?\[(HIGH|MED|LOW)\]/gim) || []).length;
-        job.findings = findings;
-        res.findings = findings;
-        if (target && family(target.model) === family(m.id)) addWarning(res, `reviewer and author are both ${family(m.id)} models; a different family catches more`);
-        res.next = findings
-          ? `Check each finding against the code, then: agent-bridge mark ${job.id} --confirmed <how many were real>`
-          : 'No findings. Continue with your own review of the diff.';
-        return { findings, reviewed_model: target?.model || null };
-      },
-    }));
+    const reviewWith = async (m) => {
+      const { job } = newJob({ task: `review (${focus}) of ${target ? target.id : 'working tree'}`, model: m, mode: 'readonly', briefed: false });
+      Object.assign(job, { mode: 'review', cwd, target: target?.id || null, reviewed_model: target?.model || null });
+      let findings = [];
+      const res = await execute(job, prompt, 'review', {
+        summaryMax: models.length > 1 ? 1500 : 6000,
+        enrich: (w, res) => {
+          findings = parseFindings(w.text);
+          job.findings = findings.length;
+          res.findings = findings.length;
+          if (target && family(target.model) === family(m.id)) addWarning(res, `reviewer and author are both ${family(m.id)} models; a different family catches more`);
+          res.next = findings.length
+            ? `Check each finding against the code, then: agent-bridge mark ${job.id} --confirmed <how many were real>`
+            : 'No findings. Continue with your own review of the diff.';
+          return { findings: findings.length, reviewed_model: target?.model || null };
+        },
+      });
+      return { res, findings, model: m.id, output: J.outputFile(job) };
+    };
+    if (models.length === 1) return out((await reviewWith(models[0])).res);
+
+    // Two reviewers: findings both report (same file, nearby line) are very likely real; Claude checks the rest.
+    const [a, b] = await Promise.all(models.map(reviewWith));
+    const c = matchFindings(a.findings, b.findings);
+    const line = (f) => f.text.split('\n')[0].replace(/\s+/g, ' ').slice(0, 220);
+    out({
+      reviews: [a, b].map((r) => ({ job: r.res.job, model: r.model, status: r.res.status, findings: r.res.findings, output: r.output, ...(r.res.warning ? { warning: r.res.warning } : {}) })),
+      agreed: c.agreed.map(([x, y]) => ({ [a.model]: line(x), [b.model]: line(y) })),
+      [`only_${a.model}`]: c.onlyA.map(line),
+      [`only_${b.model}`]: c.onlyB.map(line),
+      next: 'Agreed findings are very likely real: spot-check one. Verify every single-reviewer finding against the code (full text in each output file). Then mark both review jobs.',
+    });
   },
 
   async mark() {
@@ -497,9 +653,11 @@ const commands = {
     const models = (o.model || []).map(pickModel);
     if (models.length < 2) die('bakeoff needs at least two --model');
     const group = `b${J.newJobId().slice(1)}`;
+    const context = contextFromJobs();
+    await ensureBrief();
     const jobs = models.map((model) => newJob({ task, model, mode: 'edit' }));
     for (const { job } of jobs) { job.bakeoff = group; J.saveJob(job); }
-    const results = await Promise.all(jobs.map(({ job, brief }) => execute(job, taskPrompt(job, brief), 'bakeoff')));
+    const results = await Promise.all(jobs.map(({ job, brief }) => execute(job, taskPrompt(job, brief, context), 'bakeoff')));
     out({
       bakeoff: group,
       compare: results.map((r) => ({
@@ -519,29 +677,7 @@ const commands = {
     if (current.status === 'fresh' && !o.force) {
       return out({ brief: 'fresh', path: current.path, commits_behind: current.commits_behind, note: 'still fresh; use --force to rewrite' });
     }
-    const { job } = newJob({ task: 'write the project brief', model: m, mode: 'readonly', briefed: false });
-    job.cwd = job.root;
-    const prompt = `READ-ONLY. Explore this repository and write a PROJECT BRIEF that other coding agents will read before working here.
-Markdown, at most ~120 lines. Cover:
-- what the project is and does
-- tech stack and key versions
-- layout: the important directories/files and what lives where
-- exact commands to install, build, run, test and lint
-- conventions: style, patterns, naming, error handling
-- gotchas and things not to touch
-Be concrete and factual, no filler. Output only the brief.`;
-    let fullText = '';
-    const res = await execute(job, prompt, 'brief', {
-      summaryMax: 12000,
-      enrich: (w) => { fullText = J.stripAnsi(w.text || '').trim(); },
-    });
-    if (res.status === 'completed' && fullText.length > 200 && !fullText.startsWith('[truncated')) {
-      fs.writeFileSync(path.join(job.state_dir, 'brief.md'), fullText + '\n');
-      J.writeJson(path.join(job.state_dir, 'brief.json'), { commit: J.tryGit(job.root, 'rev-parse', 'HEAD'), created: new Date().toISOString(), model: m.id });
-      res.brief_path = path.join(job.state_dir, 'brief.md');
-      res.summary = `${fullText.split('\n').slice(0, 8).join('\n')}\n[... saved to brief_path]`;
-    }
-    out(res);
+    out(await makeBrief(m));
   },
 
   async apply() {
@@ -555,28 +691,34 @@ Be concrete and factual, no filler. Output only the brief.`;
     if (!diff.length) die('the job made no changes');
     const gitApply = (flags, env = {}) => J.run('git', ['-C', job.root, 'apply', '--whitespace=nowarn', ...flags],
       { input: diff, encoding: 'buffer', env: { ...process.env, ...env } });
-    // Plain apply touches only the working tree. If it would not apply, rehearse a 3-way merge against a throwaway
-    // copy of the index first (--3way --check exits 0 on conflicts), so conflict markers never reach the user's tree.
+    // Plain apply touches only the working tree. If it does not apply cleanly, 3-way merge in a throwaway index that
+    // holds the working tree as it is now (including other applied, uncommitted jobs), then write back only the
+    // merged files. The user's real index is never touched, and conflict markers never reach their files.
     let r, how = 'applied to working tree (not staged, not committed)';
     if (gitApply(['--check']).code === 0) r = gitApply([]);
     else {
       const tmpIndex = path.join(job.state_dir, `apply-${job.id}-${process.pid}.index`);
       const env = { GIT_INDEX_FILE: tmpIndex };
-      let conflicts;
+      const gitTmp = (...args) => J.run('git', ['-C', job.root, ...args], { env: { ...process.env, ...env } });
+      const files = J.diffInfo(job.worktree, job.base).changed_files;
       try {
         fs.copyFileSync(path.resolve(job.root, J.git(job.root, 'rev-parse', '--git-path', 'index')), tmpIndex);
+        gitTmp('add', '-A');
         r = gitApply(['--3way', '--cached'], env);
-        conflicts = J.run('git', ['-C', job.root, 'ls-files', '-u', '-z'], { env: { ...process.env, ...env } }).out
-          .split('\0').filter(Boolean).map((l) => l.split('\t')[1]);
+        const conflicts = gitTmp('ls-files', '-u', '-z').out.split('\0').filter(Boolean).map((l) => l.split('\t')[1]);
+        if (r.code !== 0 || conflicts.length) {
+          die('could not apply: the changes conflict with your working tree (nothing was changed)',
+            { conflicts: [...new Set(conflicts)], detail: J.cap(String(r.err), 1500),
+              next: `agent-bridge sync ${job.id} (the worker merges your current code and resolves the conflicts)` });
+        }
+        const inIndex = new Set(gitTmp('ls-files', '-z', '--', ...files).out.split('\0').filter(Boolean));
+        const present = files.filter((f) => inIndex.has(f));
+        if (present.length) r = gitTmp('checkout-index', '-f', '--', ...present);
+        for (const f of files.filter((f) => !inIndex.has(f))) fs.rmSync(path.join(job.root, f), { force: true }); // deleted by the job
       } finally { fs.rmSync(tmpIndex, { force: true }); }
-      if (r.code !== 0) {
-        die('could not apply: the changes conflict with your working tree (nothing was changed)',
-          { conflicts: [...new Set(conflicts)], detail: J.cap(String(r.err), 1500) });
-      }
-      r = gitApply(['--3way']);
-      how = 'applied with a 3-way merge (changes are staged, not committed)';
+      how = 'merged with your current changes and applied to the working tree (not staged, not committed)';
     }
-    if (r.code !== 0) die('could not apply: the changes conflict with your working tree', { detail: J.cap(String(r.err), 1500) });
+    if (r.code !== 0) die('could not apply the changes', { detail: J.cap(String(r.err), 1500) });
     job.status = 'applied';
     J.saveJob(job);
     J.ledger({ kind: 'applied', job: job.id, origin_model: job.origin_model, model: job.model, round: job.round });
@@ -602,6 +744,67 @@ Be concrete and factual, no filler. Output only the brief.`;
     out({ cleaned: done });
   },
 
+  // Bring a finished edit job up to date with the current code (including other agents' applied work).
+  // Conflicts go back to the same worker session, which knows its own changes; then the tests re-run.
+  async sync() {
+    const job = J.loadJob(rest[0] || die('which job?'));
+    if (job.mode !== 'edit') die('sync is for edit jobs');
+    if (job.status === 'running') die(`job ${job.id} is still running`);
+    if (job.status === 'applied') die(`job ${job.id} is already applied`);
+    requireWorktree(job);
+    const snap = J.snapshotCommit(job.root, job.base);
+    if (J.run('git', ['-C', job.worktree, 'merge-base', '--is-ancestor', snap, 'HEAD']).code === 0) return out({ job: job.id, sync: 'already up to date' });
+    J.commitAll(job.worktree, `agent-bridge: ${job.id} before sync`);
+    const m = J.run('git', ['-C', job.worktree, '-c', 'user.name=agent-bridge', '-c', 'user.email=agent-bridge@localhost', '-c', 'commit.gpgsign=false',
+      'merge', '--no-ff', '--no-edit', '-m', `agent-bridge: sync ${job.id} with the current code`, snap]);
+    const conflicts = J.git(job.worktree, 'diff', '--name-only', '--diff-filter=U').split('\n').filter(Boolean);
+    if (m.code !== 0 && !conflicts.length) die(`merge failed: ${(m.err || m.out).trim()}`);
+    job.base = snap; // from now on the job's changes are measured against the current code
+    const diffCmd = `git -C ${shQuote(job.worktree)} diff ${snap.slice(0, 12)}..HEAD`;
+
+    if (!conflicts.length) {
+      restoreLocked(job);
+      const verify = job.verify ? await runVerify(job) : null;
+      const status = verify ? (verify.passed ? 'passed' : 'verify_failed') : 'completed';
+      const res = { job: job.id, action: 'sync', status, conflicts: [], ...(verify ? { verify } : {}), ...J.diffInfo(job.worktree, job.base), diff_cmd: diffCmd };
+      res.next = nextHint(job, res);
+      Object.assign(job, { status, last_result: res });
+      J.saveJob(job);
+      return out(res);
+    }
+    const prompt = [
+      'SYNC: your branch was just merged with the latest version of the project, which includes work by other agents that the user already accepted.',
+      `ORIGINAL TASK (already done by you):\n${job.task}`,
+      `There are merge conflicts (conflict markers) in: ${conflicts.join(', ')}.`,
+      'Resolve every conflict so BOTH sides keep working. The incoming changes are already accepted: adapt your own changes to them and never drop their behavior. Remove all conflict markers.',
+      editRules(job),
+      finish(job),
+    ].join('\n\n');
+    out(await execute(job, prompt, 'sync', {
+      session: job.session_id,
+      enrich: (w, res) => {
+        res.conflicts = conflicts;
+        res.resolution_cmd = `${diffCmd} -- ${conflicts.map(shQuote).join(' ')}`;
+        const left = J.run('git', ['-C', job.worktree, 'grep', '-l', '-E', '^(<<<<<<<|>>>>>>>)( |$)', 'HEAD', '--', ...conflicts]).out.trim();
+        if (left) addWarning(res, `conflict markers are still in: ${left.replace(/HEAD:/g, '')}`);
+        res.next = `Read only the resolution (resolution_cmd); the rest was reviewed before. Then apply, or fix with notes.`;
+      },
+    }));
+  },
+
+  async config() {
+    const KEYS = { brief_model: 'model that writes the project brief automatically before the first job in a repo (empty value turns it off)' };
+    const c = J.readConfig();
+    const [key, ...val] = rest;
+    if (!key) return out({ config: c, keys: KEYS });
+    if (!KEYS[key]) die(`unknown key "${key}"; known: ${Object.keys(KEYS).join(', ')}`);
+    if (!val.length) return out({ [key]: c[key] ?? null });
+    const v = val.join(' ').trim();
+    if (v) { pickModel(v); c[key] = v; } else delete c[key];
+    J.writeConfig(c);
+    out({ [key]: c[key] ?? null });
+  },
+
   async cancel() {
     const job = J.loadJob(rest[0] || die('which job?'));
     if (job.status !== 'running') die(`job ${job.id} is ${job.status}, not running`);
@@ -611,6 +814,10 @@ Be concrete and factual, no filler. Output only the brief.`;
 
   // Claude Code status bar: must be instant, so it reads cached quota and refreshes it in the background.
   async statusline() {
+    // Claude Code pipes session info (id, transcript path, cost) to the status bar; keep it for `report`.
+    if (!process.stdin.isTTY) {
+      try { recordClaudeSession(JSON.parse(fs.readFileSync(0, 'utf8') || '{}')); } catch { /* status bar must never fail */ }
+    }
     const q = J.readJson(QUOTA_CACHE);
     if (!q || Date.now() - q.at > QUOTA_TTL_MS) {
       spawn(process.execPath, [process.argv[1], 'quota', '--refresh-cache'], { stdio: 'ignore', detached: true }).unref();
@@ -675,6 +882,13 @@ Be concrete and factual, no filler. Output only the brief.`;
       lines.push(`  ${k.padEnd(42)} ${String(s.calls).padStart(5)} ${fmt(s.in).padStart(10)} ${fmt(s.out).padStart(8)} ${fmt(s.back).padStart(10)}`);
     }
     lines.push(`  TOTAL: workers ${fmt(tot.in + tot.out)} tokens, Claude read ~${fmt(tot.back)} of results (plus the diffs it reviewed)`, '');
+    const cu = claudeUsage(since);
+    if (cu) {
+      const fresh = cu.in + cu.cache_write + cu.out;
+      lines.push(`CLAUDE (measured from ${cu.sessions} Claude Code session transcript${cu.sessions === 1 ? '' : 's'}; includes all work in those sessions, not just delegation)`);
+      lines.push(`  input ${fmt(cu.in)} · cache writes ${fmt(cu.cache_write)} · cache reads ${fmt(cu.cache_read)} · output ${fmt(cu.out)}`);
+      lines.push(`  workers did ${fmt(tot.in + tot.out)} tokens of work for ${fmt(fresh)} fresh Claude tokens (${fresh ? ((tot.in + tot.out) / fresh).toFixed(1) : '-'}x)`, '');
+    } else lines.push('CLAUDE: not measured yet (the status bar records sessions; it needs to be enabled)', '');
 
     // Scorecard: per authoring model.
     const jobs = {};
