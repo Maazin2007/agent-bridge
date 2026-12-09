@@ -18,7 +18,7 @@ const HELP = `agent-bridge <command> [options]
 
   models [filter] [--refresh]          list worker models (cached 24h)
   resolve "<plain english>"            show which exact model a phrase means
-  quota                                Antigravity + Cursor quota (no model calls)
+  quota [--json]                       quota bars for both, running jobs, today's usage (no model calls)
   run --model "<m>" [--edit] [--verify "<cmd>"] "<task>"
                                        read-only by default; --edit works in an isolated worktree
   fix <job> "<notes>" [--force]        resume the SAME worker session with notes / failing checks
@@ -44,7 +44,7 @@ try {
       edit: { type: 'boolean' }, verify: { type: 'string' }, timeout: { type: 'string' },
       cwd: { type: 'string' }, focus: { type: 'string' }, force: { type: 'boolean' },
       'no-brief': { type: 'boolean' }, confirmed: { type: 'string' }, refresh: { type: 'boolean' },
-      days: { type: 'string' }, all: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      days: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     },
   }));
 } catch (e) { console.log(JSON.stringify({ error: e.message })); process.exit(2); }
@@ -152,11 +152,16 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
     job.status = 'running';
     job.pid = process.pid;
     J.saveJob(job);
+    const watch = job.mode !== 'edit' && J.repoRoot(job.cwd || job.root);
+    var before = watch ? J.tryGit(watch, 'status', '--porcelain') : null;
     w = await runWorker({
       provider: job.provider, model: job.model, prompt, cwd: job.cwd || job.worktree || job.root,
       readonly: job.mode !== 'edit', session, timeoutSec: job.timeout, logFile: job.log,
     });
     if (w.session_id) job.session_id = w.session_id;
+    if (watch && J.tryGit(watch, 'status', '--porcelain') !== before) {
+      w.readonly_violation = `a read-only worker changed files in ${watch}; check \`git status\` there`;
+    }
   }
 
   let verify = null;
@@ -177,6 +182,7 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
       diff_cmd: `git -C ${job.worktree} diff ${job.base.slice(0, 12)}..HEAD`, worktree: job.worktree,
     });
   }
+  if (w.readonly_violation) res.warning = w.readonly_violation;
   if (q.warning || q.info) res.quota = q.warning ? `WARNING: ${q.warning}` : q.info;
   if (/NO ZDR/i.test(job.label || '')) res.privacy = 'this model is not zero-data-retention: the provider may keep the code it saw';
   if (job.brief_status && job.brief_status !== 'skipped' && action !== 'brief') res.brief = job.brief_status;
@@ -197,6 +203,44 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
   return res;
 }
 
+// ---------- quota display ----------
+
+const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
+function untilOrSince(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - Date.now();
+  const m = Math.round(Math.abs(ms) / 60000);
+  const t = m >= 1440 ? `${Math.floor(m / 1440)}d ${Math.round((m % 1440) / 60)}h` : m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
+  return ms >= 0 ? `in ${t}` : `${t} ago`;
+}
+function bar(left) {
+  const n = Math.max(0, Math.min(10, Math.round(left / 10)));
+  return `${'█'.repeat(n)}${'░'.repeat(10 - n)} ${String(Math.round(left * 10) / 10).padStart(5)}% left`;
+}
+function quotaLines(aq, cq) {
+  const warn = (left) => (left < 20 ? '  ⚠ low' : '');
+  const lines = ['QUOTA'];
+  if (aq.error) lines.push(`  Antigravity: unavailable (${aq.error})`);
+  else {
+    lines.push('  Antigravity');
+    for (const [pool, windows] of Object.entries(aq.pools)) {
+      for (const [win, v] of Object.entries(windows)) {
+        const label = `${pool.replace(' models', '').replace(' Models', '')} ${win === 'five_hour' ? '5-hour' : win}`;
+        lines.push(`    ${label.padEnd(26)} ${bar(v.remaining_pct)}${v.resets ? `   resets ${untilOrSince(v.resets)}` : ''}${warn(v.remaining_pct)}`);
+      }
+    }
+  }
+  if (cq.error) lines.push(`  Cursor: unavailable (${cq.error})`);
+  else {
+    lines.push(`  Cursor (${cq.membership}${cq.cycle_end ? `, cycle resets ${untilOrSince(cq.cycle_end)}` : ''})`);
+    for (const [label, used] of [['Cursor models (Auto, Composer)', cq.auto_used_pct], ['Other models (Fable, GPT, ...)', cq.api_used_pct], ['Total', cq.total_used_pct]]) {
+      if (typeof used === 'number') lines.push(`    ${label.padEnd(32)} ${bar(100 - used)}${warn(100 - used)}`);
+    }
+    if (cq.on_demand_cents) lines.push(`    ${'On-demand spend'.padEnd(32)} $${(cq.on_demand_cents.used / 100).toFixed(2)} of $${(cq.on_demand_cents.limit / 100).toFixed(2)}`);
+  }
+  return lines;
+}
+
 // ---------- commands ----------
 
 const commands = {
@@ -211,7 +255,27 @@ const commands = {
 
   async resolve() { out(pickModel(rest.join(' '))); },
 
-  async quota() { out({ agy: agyQuota(), cursor: await cursorQuota() }); },
+  async quota() {
+    const aq = agyQuota();
+    const cq = await cursorQuota();
+    if (o.json) return out({ agy: aq, cursor: cq });
+    const lines = quotaLines(aq, cq);
+
+    const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
+    lines.push('', `RUNNING JOBS (${running.length})`);
+    for (const j of running) {
+      lines.push(`  ${j.id}  ${`${j.provider}:${j.model}`.padEnd(34)} ${untilOrSince(j.updated).padStart(8)}  ${path.basename(j.root)}: ${j.task.replace(/\s+/g, ' ').slice(0, 50)}`);
+    }
+    if (!running.length) lines.push('  none');
+
+    const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+    const today = J.readLedger().filter((e) => e.kind === 'call' && e.ts >= midnight.toISOString());
+    const by = {};
+    for (const c of today) { const b = (by[c.provider] ||= { calls: 0, tok: 0 }); b.calls++; b.tok += (c.in || 0) + (c.out || 0); }
+    lines.push('', 'TODAY');
+    lines.push(today.length ? Object.entries(by).map(([p, b]) => `  ${p}: ${b.calls} calls, ${fmtTok(b.tok)} tokens`).join('\n') : '  no worker calls yet');
+    out(lines.join('\n'));
+  },
 
   async run() {
     const task = rest.join(' ').trim() || die('give the task as the last argument');
@@ -417,7 +481,7 @@ Be concrete and factual, no filler. Output only the brief.`;
     const since = new Date(Date.now() - days * 864e5).toISOString();
     const all = J.readLedger().filter((e) => e.ts >= since);
     const calls = all.filter((e) => e.kind === 'call');
-    const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
+    const fmt = fmtTok;
     const lines = [`agent-bridge report: last ${days} day(s)`, ''];
 
     // Savings: tokens the workers burned vs what reached Claude.
@@ -473,13 +537,7 @@ Be concrete and factual, no filler. Output only the brief.`;
       for (const [m, r] of Object.entries(reviews)) lines.push(`  ${m.padEnd(34)} ${r.reviews} reviews, ${r.findings} findings, precision ${pct(r.confirmed, r.marked)}`);
     }
 
-    const aq = agyQuota();
-    const cq = await cursorQuota();
-    lines.push('', 'QUOTA');
-    if (aq.error) lines.push(`  agy: unavailable (${aq.error})`);
-    else for (const [pool, w] of Object.entries(aq.pools)) lines.push(`  agy ${pool}: ${Object.entries(w).map(([k, v]) => `${k} ${v.remaining_pct}% left`).join(', ')}`);
-    lines.push(cq.error ? `  cursor: unavailable (${cq.error})`
-      : `  cursor (${cq.membership}): ${cq.total_used_pct}% used total (Cursor models ${cq.auto_used_pct}%, other models ${cq.api_used_pct}%)${cq.on_demand_cents ? `, on-demand ${cq.on_demand_cents.used}/${cq.on_demand_cents.limit} cents` : ''}`);
+    lines.push('', ...quotaLines(agyQuota(), await cursorQuota()));
     out(lines.join('\n'));
   },
 };

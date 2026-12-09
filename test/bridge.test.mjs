@@ -29,6 +29,14 @@ test('agy output with raw newlines in strings parses', () => {
   assert.equal(JSON.parse(fixJson('{"a":"x\ty"}')).a, 'x\ty');
 });
 
+test('empty SUCCESS from agy (denied tool) is a failure, not an answer', () => {
+  const r = parseAgy('{"conversation_id":"c","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}');
+  assert.equal(r.ok, false);
+  assert.match(r.error, /denied: Bash/);
+  assert.equal(classify(r, '', 0, false), 'failed');
+  assert.equal(parseCursor('{"type":"result","is_error":false,"result":"","session_id":"s"}').ok, false);
+});
+
 test('agy quota error that exits 0 is classified as quota_exceeded', () => {
   const r = parseAgy('{"conversation_id":"c","status":"ERROR","response":"RESOURCE_EXHAUSTED: quota exceeded"}');
   assert.equal(classify(r, '', 0, false), 'quota_exceeded');
