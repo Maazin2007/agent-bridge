@@ -38,6 +38,20 @@ test('empty SUCCESS from agy (denied tool) is a failure, not an answer', () => {
   assert.equal(parseCursor('{"type":"result","is_error":false,"result":"","session_id":"s"}').ok, false);
 });
 
+test('agy stream-json: result line parses, progress reads tool steps', async () => {
+  const out = [
+    '{"event":"init","conversation_id":"c9"}',
+    '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/r/math.mjs"}}}}',
+    '{"event":"result","result":{"conversation_id":"c9","status":"SUCCESS","response":"hello\\nworld\\n","usage":{"input_tokens":7}}}',
+  ].join('\n');
+  const r = parseAgy(out);
+  assert.deepEqual([r.ok, r.text, r.session_id, r.usage.in], [true, 'hello\nworld', 'c9', 7]);
+  const { progress } = await import('../lib/workers.mjs');
+  const log = path.join(tmp, 'p.log');
+  fs.writeFileSync(log, '\n===== start\n' + out.split('\n').slice(0, 2).join('\n') + '\n');
+  assert.match(progress({ provider: 'agy', log, root: '/r', started_at: new Date().toISOString() }), /0m · 1 tool call · last: read_file \.\/math\.mjs/);
+});
+
 test('agy quota error that exits 0 is classified as quota_exceeded', () => {
   const r = parseAgy('{"conversation_id":"c","status":"ERROR","response":"RESOURCE_EXHAUSTED: quota exceeded"}');
   assert.equal(classify(r, '', 0, false), 'quota_exceeded');
@@ -172,7 +186,7 @@ test('slow job: live progress, status bar, cancel keeps partial result, compact 
   const until = async (fn) => { for (let i = 0; i < 100; i++) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } throw new Error('timed out waiting'); };
   const line = await until(() => { const l = sh(process.execPath, [CLI, 'status']).stdout; return /running[\s\S]*1 tool call · last: read \.\/math\.mjs · thinking/.test(l) && l; });
   const id = line.match(/(j\d{4}-[0-9a-f]{4})\s+running/)[1];
-  assert.match(sh(process.execPath, [CLI, 'statusline']).stdout, /▶ claude-fable-5-2-high \dm/);
+  assert.match(sh(process.execPath, [CLI, 'statusline']).stdout, /▶ fable-5-2-high \dm 1🔧 …/);
   const job = JSON.parse(fs.readFileSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos', fs.readdirSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos')).find((d) => d.startsWith('repo-')), 'jobs', `${id}.json`)));
   assert.equal(job.timeout, 1200, 'high effort -> 20 minutes');
   assert.equal(bridge('cancel', id).cancelling, true);

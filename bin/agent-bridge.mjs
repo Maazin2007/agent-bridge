@@ -518,21 +518,22 @@ Be concrete and factual, no filler. Output only the brief.`;
       spawn(process.execPath, [process.argv[1], 'quota', '--refresh-cache'], { stdio: 'ignore', detached: true }).unref();
     }
     const parts = [];
-    const pools = q?.agy?.pools;
-    if (pools?.['Gemini Models']) {
-      const left = Math.min(...Object.values(pools['Gemini Models']).map((w) => w.remaining_pct));
-      parts.push(`agy ${left}%${left < 20 ? ' ⚠' : ''}`);
-    }
+    const pct = (left) => `${Math.round(left)}%${left < 20 ? '⚠' : ''}`;
+    const gem = q?.agy?.pools?.['Gemini Models'];
+    if (gem) parts.push(`agy wk ${gem.weekly ? pct(gem.weekly.remaining_pct) : '?'} 5h ${gem.five_hour ? pct(gem.five_hour.remaining_pct) : '?'}`);
     if (typeof q?.cursor?.total_used_pct === 'number') {
-      const left = Math.round(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0));
-      parts.push(`cursor ${left}%${left < 20 ? ' ⚠' : ''}`);
+      parts.push(`cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`);
     }
     const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
-    for (const j of running.slice(0, 2)) {
-      const mins = j.started_at ? Math.round((Date.now() - Date.parse(j.started_at)) / 60000) : 0;
-      parts.push(`▶ ${j.model} ${mins}m`);
+    const short = (id) => id.replace(/^(claude|gemini)-(4-)?/, '').replace(/-medium/, '-med');
+    for (const j of running.slice(0, 3)) {
+      // progress() reads "12m · 7 tool calls · last: ... · thinking"; keep minutes, tool count and activity
+      const p = progress(j).split(' · ');
+      const tools = p.find((x) => /tool call/.test(x))?.split(' ')[0] ?? '0';
+      const act = p.includes('writing') ? ' ✎' : p.includes('thinking') ? ' …' : '';
+      parts.push(`▶ ${short(j.model)} ${p[0]} ${tools}🔧${act}`);
     }
-    if (running.length > 2) parts.push(`+${running.length - 2} more`);
+    if (running.length > 3) parts.push(`+${running.length - 3} more`);
     process.stdout.write(parts.length ? parts.join(' · ') : 'agent-bridge: idle');
   },
 
