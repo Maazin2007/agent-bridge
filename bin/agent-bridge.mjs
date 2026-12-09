@@ -531,7 +531,9 @@ Be concrete and factual, no filler. Output only the brief.`;
       const p = progress(j).split(' · ');
       const tools = p.find((x) => /tool call/.test(x))?.split(' ')[0] ?? '0';
       const act = p.includes('writing') ? ' ✎' : p.includes('thinking') ? ' …' : '';
-      parts.push(`▶ ${short(j.model)} ${p[0]} ${tools}🔧${act}`);
+      const sec = j.started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(j.started_at)) / 1000)) : 0;
+      const clock = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; // local clock, never asks the worker
+      parts.push(`▶ ${short(j.model)} ${clock} ${tools}🔧${act}`);
     }
     if (running.length > 3) parts.push(`+${running.length - 3} more`);
     process.stdout.write(parts.length ? parts.join(' · ') : 'agent-bridge: idle');
