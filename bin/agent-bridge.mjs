@@ -353,26 +353,11 @@ function summaryAndReport(text, max) {
 
 // ---------- quota display ----------
 
-// Pixel icons, 4 pixel rows drawn as 2 text rows with half blocks (fg = top pixel, bg = bottom pixel).
-// '.' is transparent, so holes (Clawd's eyes) show the terminal background.
-function pixelArt(rows, pal) {
-  const out = [];
-  for (let y = 0; y < rows.length; y += 2) {
-    let s = '';
-    for (let x = 0; x < rows[y].length; x++) {
-      const t = pal[rows[y][x]], b = pal[rows[y + 1][x]];
-      s += t && b ? `\x1b[38;2;${t}m\x1b[48;2;${b}m▀\x1b[0m` : t ? `\x1b[38;2;${t}m▀\x1b[0m` : b ? `\x1b[38;2;${b}m▄\x1b[0m` : '\u2800'; // braille blank: a leading space could get trimmed
-    }
-    out.push(s);
-  }
-  return out;
-}
-const ICONS = {
-  claude: pixelArt([' ooooooo ', ' o ooo o ', 'ooooooooo', ' o o o o '], { o: '217;119;87' }),
-  agy: pixelArt(['  bbgg  ', ' bb  yy ', 'bb    rr', 'b      r'],
-    { b: '66;133;244', g: '52;168;83', y: '251;188;5', r: '234;67;53' }),
-  cursor: pixelArt(['  wwww  ', 'ggwwwwdd', 'ggggdddd', '  ggdd  '], { w: '230;230;230', g: '150;150;150', d: '80;80;80' }),
-};
+// Status bar icons: one plain Unicode glyph each (no Nerd Font needed), truecolor.
+const GLYPH = { claude: ['✳', '217;119;87'], agy: ['✦', '66;133;244'], cursor: ['⬢', '229;231;235'] };
+const glyph = (k) => `\x1b[38;2;${GLYPH[k][1]}m${GLYPH[k][0]}\x1b[0m`;
+// Row 0 carries the glyph; row 1 a U+2800 blank of the same width (a leading space could get trimmed).
+const ICONS = Object.fromEntries(Object.keys(GLYPH).map((k) => [k, [glyph(k), '⠀']]));
 const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
 function untilOrSince(iso) {
   if (!iso) return '';
@@ -429,7 +414,10 @@ const QUOTA_CACHE = path.join(J.HOME, 'quota-cache.json');
 const QUOTA_TTL_MS = 5 * 60000;
 async function freshQuota() {
   const q = { at: Date.now(), agy: agyQuota(), cursor: await cursorQuota() };
-  J.writeJson(QUOTA_CACHE, q);
+  // A failed fetch keeps the last good numbers in the cache, so the status bar doesn't go blank.
+  const prev = J.readJson(QUOTA_CACHE) || {};
+  const keep = (k) => (q[k]?.error && prev[k] && !prev[k].error ? prev[k] : q[k]);
+  J.writeJson(QUOTA_CACHE, { ...q, agy: keep('agy'), cursor: keep('cursor') });
   return q;
 }
 
@@ -897,7 +885,7 @@ const commands = {
     }
     const C = { reset: '\x1b[0m', dim: '\x1b[2m', red: '\x1b[31m', yellow: '\x1b[33m', green: '\x1b[32m', cyan: '\x1b[36m', magenta: '\x1b[35m', orange: '\x1b[38;5;208m' };
     const paint = (c, t) => `${c}${t}${C.reset}`;
-    const MARK = { claude: paint(C.orange, '◉'), agy: paint(C.cyan, '▲'), cursor: paint(C.magenta, '◆') };
+    const MARK = { claude: glyph('claude'), agy: glyph('agy'), cursor: glyph('cursor') };
     // Remaining capacity as a 5-step bar: green, yellow under 50%, red under 20%.
     const meter = (left) => {
       const n = Math.max(0, Math.min(5, Math.round(left / 20)));

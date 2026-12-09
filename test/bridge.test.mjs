@@ -203,7 +203,7 @@ test('slow job: live progress, status bar, cancel keeps partial result, compact 
   const until = async (fn) => { for (let i = 0; i < 100; i++) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } throw new Error('timed out waiting'); };
   const line = await until(() => { const l = sh(process.execPath, [CLI, 'status']).stdout; return /running[\s\S]*1 tool call · last: read math\.mjs · thinking/.test(l) && l; });
   const id = line.match(/(j\d{4}-[0-9a-f]{8})\s+running/)[1];
-  assert.match(sh(process.execPath, [CLI, 'statusline']).stdout.replace(/\x1b\[[\d;]*m/g, ''), /◆ fable-5-2-high\s+0:\d\d\/20:00 \S+ 🔧1 💭 thinking · read math\.mjs/);
+  assert.match(sh(process.execPath, [CLI, 'statusline']).stdout.replace(/\x1b\[[\d;]*m/g, ''), /⬢ fable-5-2-high\s+0:\d\d\/20:00 \S+ 🔧1 💭 thinking · read math\.mjs/);
   const job = JSON.parse(fs.readFileSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos', fs.readdirSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos')).find((d) => d.startsWith('repo-')), 'jobs', `${id}.json`)));
   assert.equal(job.timeout, 1200, 'high effort -> 20 minutes');
   assert.equal(bridge('cancel', id).cancelling, true);
