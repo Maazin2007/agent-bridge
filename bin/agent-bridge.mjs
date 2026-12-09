@@ -7,7 +7,7 @@ import path from 'node:path';
 import * as J from '../lib/jobs.mjs';
 import { spawn } from 'node:child_process';
 import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf } from '../lib/workers.mjs';
-import { agyQuota, cursorQuota, quotaCheck } from '../lib/quota.mjs';
+import { agyQuota, cursorQuota, quotaCheck, findAgyPool } from '../lib/quota.mjs';
 
 const MAX_ROUNDS = 3;
 const SUMMARY_MAX = 1500;
@@ -63,6 +63,11 @@ function posNumber(name, fallback) {
 const out = (x) => console.log(typeof x === 'string' ? x : JSON.stringify(x, null, 2));
 function die(error, extra = {}) { out({ error, ...extra }); process.exit(2); }
 const headCap = (s, max, note) => (s.length <= max ? s : `${s.slice(0, max)}\n[... truncated: ${note}]`);
+const shQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+const addWarning = (res, msg) => { res.warning = res.warning ? `${res.warning}; ${msg}` : msg; };
+function requireWorktree(job) {
+  if (job.cleaned || !job.worktree || !fs.existsSync(job.worktree)) die(`job ${job.id} was cleaned up; its worktree is gone`);
+}
 
 // ---------- models ----------
 
@@ -118,6 +123,7 @@ function newJob({ task, model, mode, briefed = true }) {
   const job = {
     id, root, state_dir: dir, task, mode, cwd: mode === 'edit' ? null : cwd,
     provider: model.provider, model: model.id, label: model.label, origin_model: model.id,
+    status: 'pending',
     verify: o.verify || null, timeout: posNumber('timeout', defaultTimeout(model.id)),
     log: path.join(dir, 'logs', `${id}.log`), created: new Date().toISOString(), round: 0, history: [],
   };
@@ -165,13 +171,14 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
     J.saveJob(job);
     const watch = job.mode !== 'edit' && J.repoRoot(job.cwd || job.root);
     var before = watch ? J.tryGit(watch, 'status', '--porcelain') : null;
+    var beforeHead = watch ? J.tryGit(watch, 'rev-parse', 'HEAD') : null;
     w = await runWorker({
       provider: job.provider, model: job.model, prompt, cwd: job.cwd || job.worktree || job.root,
       readonly: job.mode !== 'edit', session, timeoutSec: job.timeout, logFile: job.log,
     });
     if (w.session_id) job.session_id = w.session_id;
-    if (watch && J.tryGit(watch, 'status', '--porcelain') !== before) {
-      w.readonly_violation = `files in ${watch} changed while a read-only worker ran (could also be you or Claude editing meanwhile); check \`git status\``;
+    if (watch && (J.tryGit(watch, 'status', '--porcelain') !== before || J.tryGit(watch, 'rev-parse', 'HEAD') !== beforeHead)) {
+      w.readonly_violation = `files or commits in ${watch} changed while a read-only worker ran (could also be you or Claude editing meanwhile); check \`git status\` and \`git log\``;
     }
   }
 
@@ -190,10 +197,10 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
   };
   if (job.mode === 'edit') {
     Object.assign(res, J.diffInfo(job.worktree, job.base), {
-      diff_cmd: `git -C ${job.worktree} diff ${job.base.slice(0, 12)}..HEAD`, worktree: job.worktree,
+      diff_cmd: `git -C ${shQuote(job.worktree)} diff ${job.base.slice(0, 12)}..HEAD`, worktree: job.worktree,
     });
   }
-  if (w.readonly_violation) res.warning = w.readonly_violation;
+  if (w.readonly_violation) addWarning(res, w.readonly_violation);
   if (q.warning || q.info) res.quota = q.warning ? `WARNING: ${q.warning}` : q.info;
   if (/NO ZDR/i.test(job.label || '')) res.privacy = 'this model is not zero-data-retention: the provider may keep the code it saw';
   if (job.brief_status && job.brief_status !== 'skipped' && action !== 'brief') res.brief = job.brief_status;
@@ -328,6 +335,7 @@ const commands = {
     const job = J.loadJob(rest[0] || die('which job?'));
     const notes = rest.slice(1).join(' ').trim();
     if (job.status === 'running') die(`job ${job.id} is still running`);
+    if (job.mode === 'edit') requireWorktree(job);
     if (!job.session_id) die('no worker session to resume (the worker never started). Use handoff instead.');
     if (job.round >= MAX_ROUNDS && !o.force) die(`job ${job.id} has used ${job.round} rounds (limit ${MAX_ROUNDS}). Ask the user before continuing; then rerun with --force.`);
     if (o.verify) job.verify = o.verify;
@@ -345,9 +353,15 @@ const commands = {
   async handoff() {
     const job = J.loadJob(rest[0] || die('which job?'));
     if (job.status === 'running') die(`job ${job.id} is still running`);
+    if (job.mode === 'edit') requireWorktree(job);
     const m = pickModel(o.model?.[0]);
     const notes = rest.slice(1).join(' ').trim();
-    const diff = job.worktree ? J.run('git', ['-C', job.worktree, 'diff', job.base, 'HEAD']).out : '';
+    let diff = '';
+    if (job.worktree) {
+      const dr = J.run('git', ['-C', job.worktree, 'diff', job.base, 'HEAD']);
+      if (dr.code !== 0) die(`git diff failed: ${(dr.err || dr.out).trim()}`);
+      diff = dr.out;
+    }
     const b = briefState(job.state_dir, job.root);
     const prompt = [
       job.mode === 'readonly' && 'READ-ONLY: do not create, modify or delete any files.',
@@ -379,11 +393,16 @@ const commands = {
     let diff, cwd;
     if (target) {
       if (!target.worktree) die('that job is read-only; there is no diff to review');
+      requireWorktree(target);
       cwd = target.worktree;
-      diff = J.run('git', ['-C', cwd, 'diff', target.base, 'HEAD']).out;
+      const dr = J.run('git', ['-C', cwd, 'diff', target.base, 'HEAD']);
+      if (dr.code !== 0) die(`git diff failed: ${(dr.err || dr.out).trim()}`);
+      diff = dr.out;
     } else {
       cwd = J.repoRoot(path.resolve(o.cwd || process.cwd())) || die('not in a git repository');
-      diff = J.run('git', ['-C', cwd, 'diff', 'HEAD']).out;
+      const dr = J.run('git', ['-C', cwd, 'diff', 'HEAD']);
+      if (dr.code !== 0) die(`git diff failed: ${(dr.err || dr.out).trim()}`);
+      diff = dr.out;
       const untracked = J.git(cwd, 'ls-files', '--others', '--exclude-standard');
       if (untracked) diff += `\n\nNEW UNTRACKED FILES (read them directly):\n${untracked}`;
     }
@@ -401,10 +420,10 @@ const commands = {
     out(await execute(job, prompt, 'review', {
       summaryMax: 6000,
       enrich: (w, res) => {
-        const findings = (w.text.match(/^\s*[-*]\s*\[(HIGH|MED|LOW)\]/gim) || []).length;
+        const findings = (w.text.match(/^\s*(?:[-*]|\d+[.)])?\s*(?:\*\*)?\[(HIGH|MED|LOW)\]/gim) || []).length;
         job.findings = findings;
         res.findings = findings;
-        if (target && family(target.model) === family(m.id)) res.warning = `reviewer and author are both ${family(m.id)} models; a different family catches more`;
+        if (target && family(target.model) === family(m.id)) addWarning(res, `reviewer and author are both ${family(m.id)} models; a different family catches more`);
         res.next = findings
           ? `Check each finding against the code, then: agent-bridge mark ${job.id} --confirmed <how many were real>`
           : 'No findings. Continue with your own review of the diff.';
@@ -418,6 +437,8 @@ const commands = {
     if (job.mode !== 'review') die('mark is for review jobs');
     const confirmed = Number(o.confirmed);
     if (!Number.isInteger(confirmed) || confirmed < 0 || confirmed > (job.findings ?? 0)) die(`--confirmed must be 0..${job.findings ?? 0}`);
+    job.marked = confirmed;
+    J.saveJob(job);
     J.ledger({ kind: 'mark', job: job.id, provider: job.provider, model: job.model, confirmed, total: job.findings });
     out({ job: job.id, reviewer: job.model, confirmed, total: job.findings });
   },
@@ -443,11 +464,13 @@ const commands = {
 
   async brief() {
     const m = pickModel(o.model?.[0]);
-    const { job } = newJob({ task: 'write the project brief', model: m, mode: 'readonly', briefed: false });
-    const current = briefState(job.state_dir, job.root);
+    const cwd = path.resolve(o.cwd || process.cwd());
+    const root = J.repoRoot(cwd) || cwd;
+    const current = briefState(J.stateDir(root), root);
     if (current.status === 'fresh' && !o.force) {
       return out({ brief: 'fresh', path: current.path, commits_behind: current.commits_behind, note: 'still fresh; use --force to rewrite' });
     }
+    const { job } = newJob({ task: 'write the project brief', model: m, mode: 'readonly', briefed: false });
     job.cwd = job.root;
     const prompt = `READ-ONLY. Explore this repository and write a PROJECT BRIEF that other coding agents will read before working here.
 Markdown, at most ~120 lines. Cover:
@@ -458,12 +481,16 @@ Markdown, at most ~120 lines. Cover:
 - conventions: style, patterns, naming, error handling
 - gotchas and things not to touch
 Be concrete and factual, no filler. Output only the brief.`;
-    const res = await execute(job, prompt, 'brief', { summaryMax: 12000 });
-    if (res.status === 'completed' && res.summary.length > 200) {
-      fs.writeFileSync(path.join(job.state_dir, 'brief.md'), res.summary + '\n');
+    let fullText = '';
+    const res = await execute(job, prompt, 'brief', {
+      summaryMax: 12000,
+      enrich: (w) => { fullText = J.stripAnsi(w.text || '').trim(); },
+    });
+    if (res.status === 'completed' && fullText.length > 200 && !fullText.startsWith('[truncated')) {
+      fs.writeFileSync(path.join(job.state_dir, 'brief.md'), fullText + '\n');
       J.writeJson(path.join(job.state_dir, 'brief.json'), { commit: J.tryGit(job.root, 'rev-parse', 'HEAD'), created: new Date().toISOString(), model: m.id });
       res.brief_path = path.join(job.state_dir, 'brief.md');
-      res.summary = `${res.summary.split('\n').slice(0, 8).join('\n')}\n[... saved to brief_path]`;
+      res.summary = `${fullText.split('\n').slice(0, 8).join('\n')}\n[... saved to brief_path]`;
     }
     out(res);
   },
@@ -519,7 +546,7 @@ Be concrete and factual, no filler. Output only the brief.`;
     }
     const parts = [];
     const pct = (left) => `${Math.round(left)}%${left < 20 ? '⚠' : ''}`;
-    const gem = q?.agy?.pools?.['Gemini Models'];
+    const gem = findAgyPool(q?.agy?.pools, 'gemini')?.[1];
     if (gem) parts.push(`agy wk ${gem.weekly ? pct(gem.weekly.remaining_pct) : '?'} 5h ${gem.five_hour ? pct(gem.five_hour.remaining_pct) : '?'}`);
     if (typeof q?.cursor?.total_used_pct === 'number') {
       parts.push(`cursor ${pct(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0))}`);
@@ -577,23 +604,23 @@ Be concrete and factual, no filler. Output only the brief.`;
     // Scorecard: per authoring model.
     const jobs = {};
     for (const c of calls.filter((c) => c.mode === 'edit')) {
-      const j = (jobs[c.job] ||= { origin: c.origin_model, calls: [] });
-      j.calls.push(c);
+      (jobs[c.job] ||= []).push(c);
     }
-    const applied = new Set(all.filter((e) => e.kind === 'applied').map((e) => e.job));
+    const applied = new Map(all.filter((e) => e.kind === 'applied').map((e) => [e.job, e.model]));
     const score = {};
-    for (const [id, j] of Object.entries(jobs)) {
-      const verified = j.calls.filter((c) => c.verify !== null);
-      const s = (score[j.origin] ||= { jobs: 0, verified: 0, first: 0, passed: 0, rounds: 0, tokens: 0, applied: 0 });
-      s.jobs++;
-      s.tokens += j.calls.reduce((a, c) => a + (c.in || 0) + (c.out || 0), 0);
-      if (applied.has(id)) s.applied++;
+    const entry = (m) => (score[m] ||= { jobs: 0, verified: 0, first: 0, passed: 0, rounds: 0, tokens: 0, applied: 0 });
+    for (const [id, jobCalls] of Object.entries(jobs)) {
+      const modelsInJob = new Set(jobCalls.map((c) => c.model));
+      for (const m of modelsInJob) entry(m).jobs++;
+      for (const c of jobCalls) entry(c.model).tokens += (c.in || 0) + (c.out || 0);
+      if (applied.has(id)) entry(applied.get(id) || jobCalls.at(-1).model).applied++;
+      const verified = jobCalls.filter((c) => c.verify !== null);
       if (!verified.length) continue;
-      s.verified++;
-      const firstCall = j.calls.find((c) => c.round === 1);
-      if (firstCall?.verify === true) s.first++;
-      const pass = j.calls.find((c) => c.verify === true);
-      if (pass) { s.passed++; s.rounds += pass.round; }
+      for (const m of modelsInJob) entry(m).verified++;
+      const firstCall = jobCalls.find((c) => c.round === 1);
+      if (firstCall?.verify === true) entry(firstCall.model).first++;
+      const pass = jobCalls.find((c) => c.verify === true);
+      if (pass) { entry(pass.model).passed++; entry(pass.model).rounds += pass.round; }
     }
     lines.push('SCORECARD (authoring model; pass rates only count jobs run with --verify)');
     lines.push(`  ${'model'.padEnd(34)} ${'jobs'.padStart(4)} ${'1st-try'.padStart(8)} ${'passed'.padStart(7)} ${'avg rnds'.padStart(8)} ${'tok/job'.padStart(8)} ${'applied'.padStart(7)}`);
@@ -606,7 +633,9 @@ Be concrete and factual, no filler. Output only the brief.`;
     const reviews = {};
     const reviewer = (m) => (reviews[m] ||= { reviews: 0, findings: 0, confirmed: 0, marked: 0 });
     for (const c of calls.filter((c) => c.action === 'review')) { reviewer(c.model).reviews++; reviewer(c.model).findings += c.findings || 0; }
-    for (const m of all.filter((e) => e.kind === 'mark')) { reviewer(m.model).confirmed += m.confirmed; reviewer(m.model).marked += m.total; }
+    const lastMark = new Map();
+    for (const m of all.filter((e) => e.kind === 'mark')) lastMark.set(m.job, m);
+    for (const m of lastMark.values()) { reviewer(m.model).confirmed += m.confirmed; reviewer(m.model).marked += m.total; }
     if (Object.keys(reviews).length) {
       lines.push('', 'REVIEWERS (precision = findings that held up when checked)');
       for (const [m, r] of Object.entries(reviews)) lines.push(`  ${m.padEnd(34)} ${r.reviews} reviews, ${r.findings} findings, precision ${pct(r.confirmed, r.marked)}`);

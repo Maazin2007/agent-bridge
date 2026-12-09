@@ -19,7 +19,8 @@ process.env.AGENT_BRIDGE_NOTIFY = 'off';
 for (const f of ['agy.mjs', 'cursor-agent.mjs']) fs.chmodSync(path.join(here, 'fakes', f), 0o755);
 
 const { fixJson, parseAgy, parseCursor, resolveModel, parseAgyModels, parseCursorModels, classify } = await import('../lib/workers.mjs');
-const { parseAgyUsage, unsealCursorToken } = await import('../lib/quota.mjs');
+const { parseAgyUsage, unsealCursorToken, findAgyPool, cursorPool, cursorQuota } = await import('../lib/quota.mjs');
+const { newJobId } = await import('../lib/jobs.mjs');
 
 test('agy output with raw newlines in strings parses', () => {
   const r = parseAgy('{"conversation_id":"c1","status":"SUCCESS","response":"line1\nline2\n","usage":{"input_tokens":5,"output_tokens":2}}');
@@ -108,9 +109,13 @@ test('cursor safe-storage token unseals', () => {
 
 const CLI = path.join(here, '../bin/agent-bridge.mjs');
 const repo = path.join(tmp, 'repo');
-const sh = (cmd, args, cwd = repo) => spawnSync(cmd, args, { cwd, encoding: 'utf8' });
+const sh = (cmd, args, cwd = repo, env = process.env) => spawnSync(cmd, args, { cwd, encoding: 'utf8', env });
 const bridge = (...args) => {
   const r = sh(process.execPath, [CLI, ...args]);
+  try { return JSON.parse(r.stdout); } catch { return { raw: r.stdout, stderr: r.stderr, code: r.status }; }
+};
+const bridgeEnv = (extraEnv, ...args) => {
+  const r = sh(process.execPath, [CLI, ...args], repo, { ...process.env, ...extraEnv });
   try { return JSON.parse(r.stdout); } catch { return { raw: r.stdout, stderr: r.stderr, code: r.status }; }
 };
 
@@ -185,7 +190,7 @@ test('slow job: live progress, status bar, cancel keeps partial result, compact 
   child.stdout.on('data', (d) => { stdout += d; });
   const until = async (fn) => { for (let i = 0; i < 100; i++) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } throw new Error('timed out waiting'); };
   const line = await until(() => { const l = sh(process.execPath, [CLI, 'status']).stdout; return /running[\s\S]*1 tool call · last: read \.\/math\.mjs · thinking/.test(l) && l; });
-  const id = line.match(/(j\d{4}-[0-9a-f]{4})\s+running/)[1];
+  const id = line.match(/(j\d{4}-[0-9a-f]{8})\s+running/)[1];
   assert.match(sh(process.execPath, [CLI, 'statusline']).stdout, /▶ fable-5-2-high \dm 1🔧 …/);
   const job = JSON.parse(fs.readFileSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos', fs.readdirSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos')).find((d) => d.startsWith('repo-')), 'jobs', `${id}.json`)));
   assert.equal(job.timeout, 1200, 'high effort -> 20 minutes');
@@ -206,4 +211,105 @@ test('several models answer a read-only question in parallel; bad numbers are re
   assert.deepEqual(r.results.map((x) => x.provider).sort(), ['agy', 'cursor']);
   assert.match(bridge('run', '--model', 'hydrogen low', '--model', 'neon high', '--edit', 'x').error, /bakeoff/);
   assert.match(bridge('run', '--model', 'hydrogen low', '--timeout', '10m', 'x').error, /positive number/);
+});
+
+test('quota helpers: agy substring pool match, cursorPool via family, cursorQuota sqlite3 error', async () => {
+  const pools = { 'Gemini 4 Models': { weekly: { remaining_pct: 80 } }, 'Claude / GPT': { weekly: { remaining_pct: 50 } } };
+  assert.equal(findAgyPool(pools, 'gemini-4-neon-high')[0], 'Gemini 4 Models');
+  assert.equal(findAgyPool(pools, 'claude-opus-5-5-high')[0], 'Claude / GPT');
+  assert.equal(cursorPool('auto'), 'auto_used_pct');
+  assert.equal(cursorPool('composer-1'), 'auto_used_pct');
+  assert.equal(cursorPool('cursor-composer-1'), 'auto_used_pct');
+  assert.equal(cursorPool('cursor-claude-opus'), 'api_used_pct');
+  assert.equal(cursorPool('claude-fable-5-2-high'), 'api_used_pct');
+
+  if (process.platform === 'darwin') {
+    const fakeBin = path.join(tmp, 'fake-bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const fakeSqlite = path.join(fakeBin, 'sqlite3');
+    fs.writeFileSync(fakeSqlite, '#!/bin/sh\necho "args:$*" >&2\nexit 1\n', { mode: 0o755 });
+    const prevOff = process.env.AGENT_BRIDGE_CURSOR_QUOTA;
+    const prevPath = process.env.PATH;
+    try {
+      delete process.env.AGENT_BRIDGE_CURSOR_QUOTA;
+      process.env.PATH = `${fakeBin}:${prevPath}`;
+      const q = await cursorQuota();
+      assert.match(q.error, /args:.*-cmd \.timeout 2000/, 'sqlite3 receives .timeout 2000 and returns stderr on failure');
+      assert.doesNotMatch(q.error, /no Cursor login found/);
+    } finally {
+      process.env.AGENT_BRIDGE_CURSOR_QUOTA = prevOff;
+      process.env.PATH = prevPath;
+    }
+  }
+});
+
+test('newJobId uses 4 random bytes (8 hex chars) and diff_cmd single-quotes worktree', () => {
+  assert.match(newJobId(), /^j\d{4}-[0-9a-f]{8}$/);
+  const r = bridge('run', '--model', 'hydrogen low', '--edit', 'quote test');
+  assert.ok(r.diff_cmd.startsWith(`git -C '${r.worktree}' diff `), r.diff_cmd);
+  bridge('cleanup', r.job);
+});
+
+test('requireWorktree guards cleaned jobs for fix, handoff and review', () => {
+  const r = bridge('run', '--model', 'hydrogen low', '--edit', 'clean me');
+  assert.deepEqual(bridge('cleanup', r.job).cleaned, [r.job]);
+  assert.match(bridge('fix', r.job, 'more').error, /was cleaned up; its worktree is gone/);
+  assert.match(bridge('handoff', r.job, '--model', 'cursor fable 5.2 high').error, /was cleaned up; its worktree is gone/);
+  assert.match(bridge('review', r.job, '--model', 'cursor grok 4.7 medium').error, /was cleaned up; its worktree is gone/);
+});
+
+test('review counts numbered/bold findings, warns on reviewer commit without overwriting, and report uses last mark', () => {
+  const isoHome = path.join(tmp, 'home-review');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+  const r = bridgeEnv(env, 'run', '--model', 'hydrogen low', '--edit', 'edit for review');
+  const rv = bridgeEnv({
+    ...env,
+    FAKE_COMMIT_IN_REVIEW: '1',
+    FAKE_REVIEW_RESPONSE: '1. **[HIGH]** math.mjs:1 — bug\\n2) [MED] math.mjs:2 — edge\\n**[LOW]** math.mjs:3 — nit',
+  }, 'review', r.job, '--model', 'neon high');
+  assert.equal(rv.findings, 3, JSON.stringify(rv));
+  assert.match(rv.warning, /files or commits in .* changed/, 'HEAD commit by reviewer flagged');
+  assert.match(rv.warning, /both google/, 'same-family warning preserved alongside violation');
+
+  bridgeEnv(env, 'mark', rv.job, '--confirmed', '3');
+  bridgeEnv(env, 'mark', rv.job, '--confirmed', '1');
+  const jobFile = path.join(path.dirname(path.dirname(rv.log)), 'jobs', `${rv.job}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(jobFile, 'utf8')).marked, 1);
+
+  const rep = sh(process.execPath, [CLI, 'report'], repo, { ...process.env, ...env }).stdout;
+  assert.match(rep, /precision 33%/, rep);
+  bridgeEnv(env, 'cleanup', r.job);
+});
+
+test('report scorecard attributes handoff tokens and pass to the model that made each call', () => {
+  const isoHome = path.join(tmp, 'home-handoff');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+  const r1 = bridgeEnv(env, 'run', '--model', 'hydrogen low', '--edit', '--verify', 'node test.mjs', 'fix add');
+  assert.equal(r1.status, 'verify_failed');
+  const r2 = bridgeEnv(env, 'handoff', r1.job, '--model', 'cursor fable 5.2 high');
+  assert.equal(r2.status, 'passed', JSON.stringify(r2));
+  const rep = sh(process.execPath, [CLI, 'report'], repo, { ...process.env, ...env }).stdout;
+  assert.match(rep, /gemini-4-hydrogen-low\s+1\s+0%\s+0%\s+-\s+1\.1k/, rep);
+  assert.match(rep, /claude-fable-5-2-high\s+1\s+0%\s+100%\s+2\.0\s+2\.1k/, rep);
+  bridgeEnv(env, 'cleanup', r1.job);
+});
+
+test('brief saves full text without truncation, refuses [truncated prefix, and skips newJob when fresh', () => {
+  const isoHome = path.join(tmp, 'home-brief');
+  const env = { AGENT_BRIDGE_HOME: isoHome };
+
+  const bad = bridgeEnv({ ...env, FAKE_BRIEF_RESPONSE: '[truncated: bad] ' + 'x'.repeat(300) }, 'brief', '--model', 'hydrogen low');
+  assert.equal(bad.brief_path, undefined, 'refuses to save text starting with [truncated');
+
+  const longText = '# Full Brief\\n' + 'A'.repeat(13000);
+  const ok = bridgeEnv({ ...env, FAKE_BRIEF_RESPONSE: longText }, 'brief', '--model', 'hydrogen low');
+  assert.ok(ok.brief_path && fs.existsSync(ok.brief_path));
+  const saved = fs.readFileSync(ok.brief_path, 'utf8');
+  assert.ok(saved.startsWith('# Full Brief\n') && saved.length > 13000, 'full untruncated brief saved');
+
+  const jobsDir = path.join(path.dirname(ok.brief_path), 'jobs');
+  const beforeCount = fs.readdirSync(jobsDir).length;
+  const fresh = bridgeEnv(env, 'brief', '--model', 'hydrogen low');
+  assert.equal(fresh.brief, 'fresh');
+  assert.equal(fs.readdirSync(jobsDir).length, beforeCount, 'fresh brief creates no orphan job file');
 });

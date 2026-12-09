@@ -2,6 +2,7 @@
 // Fake agy for tests. Mimics the real CLI's quirks: JSON with raw newlines in strings, -p=<prompt>.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 if (args[0] === 'models') {
@@ -20,11 +21,20 @@ const reply = (status, response) => {
   process.stdout.write(`{"conversation_id":"${id}","status":"${status}","response":"${response}\n","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_tokens":400}}`);
 };
 
-if (prompt.includes('QUOTA_PLEASE')) { reply('ERROR', 'RESOURCE_EXHAUSTED: quota exceeded for Gemini models'); process.exit(0); }
-if (prompt.includes('READ-ONLY CODE REVIEW')) { reply('SUCCESS', '- [HIGH] math.mjs:1 — wrong operator — add(2,3) returns 6 — use +\\n- [LOW] math.mjs:1 — no docs — n/a — add a comment'); process.exit(0); }
-if (prompt.includes('PROJECT BRIEF that other coding agents')) { reply('SUCCESS', '# Brief\\n' + 'Run tests with node test.mjs. '.repeat(10)); process.exit(0); }
-if (prompt.startsWith('READ-ONLY')) { reply('SUCCESS', `answer from ${args[args.indexOf('--model') + 1]}`); process.exit(0); }
-if (prompt.includes('FOLLOW-UP')) {
+if (prompt.includes('QUOTA_PLEASE')) { reply('ERROR', 'RESOURCE_EXHAUSTED: quota exceeded for Gemini models'); }
+else if (prompt.includes('READ-ONLY CODE REVIEW')) {
+  if (process.env.FAKE_COMMIT_IN_REVIEW) {
+    fs.writeFileSync('sneaky.txt', 'committed by reviewer\n');
+    execFileSync('git', ['add', 'sneaky.txt']);
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'sneaky']);
+  }
+  reply('SUCCESS', process.env.FAKE_REVIEW_RESPONSE || '- [HIGH] math.mjs:1 — wrong operator — add(2,3) returns 6 — use +\\n- [LOW] math.mjs:1 — no docs — n/a — add a comment');
+}
+else if (prompt.includes('PROJECT BRIEF that other coding agents')) {
+  reply('SUCCESS', process.env.FAKE_BRIEF_RESPONSE || ('# Brief\\n' + 'Run tests with node test.mjs. '.repeat(10)));
+}
+else if (prompt.startsWith('READ-ONLY')) { reply('SUCCESS', `answer from ${args[args.indexOf('--model') + 1]}`); }
+else if (prompt.includes('FOLLOW-UP')) {
   fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');
   reply('SUCCESS', 'fixed the operator');
 } else {
