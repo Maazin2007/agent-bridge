@@ -719,7 +719,7 @@ test('item 5 & 6: Cursor quota guard, pacing, ahead-of-pace warning, and statusl
     cursor: { total_used_pct: 50, auto_used_pct: 20, api_used_pct: 40, pace: { used_pct: 40, elapsed_pct: 35 } },
   }));
   const slOk = sh(process.execPath, [CLI, 'statusline'], repo, { AGENT_BRIDGE_HOME: isoHome }).stdout.replace(/\x1b\[\d+m/g, '');
-  assert.match(slOk, /◆ cursor 60%/);
+  assert.match(slOk, /◆ cursor \S+ 60%/);
   assert.doesNotMatch(slOk, /⚡/);
 });
 
