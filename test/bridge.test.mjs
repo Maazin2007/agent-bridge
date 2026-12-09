@@ -57,7 +57,7 @@ test('agy quota error that exits 0 is classified as quota_exceeded', () => {
   const r = parseAgy('{"conversation_id":"c","status":"ERROR","response":"RESOURCE_EXHAUSTED: quota exceeded"}');
   assert.equal(classify(r, '', 0, false), 'quota_exceeded');
   const ok = parseAgy('{"conversation_id":"c","status":"SUCCESS","response":"Added a rate limiter that returns 429 when the limit is exceeded."}');
-  assert.equal(classify({ ...ok, text: ok.text + ' '.repeat(400) }, '', 0, false), 'completed', 'long normal answers mentioning limits are not quota errors');
+  assert.equal(classify(ok, '', 0, false), 'completed', 'a successful answer that mentions limits is not a quota error');
 });
 
 test('cursor stream-json parsing keeps session and final text', () => {
@@ -109,15 +109,27 @@ test('cursor safe-storage token unseals', () => {
 
 const CLI = path.join(here, '../bin/agent-bridge.mjs');
 const repo = path.join(tmp, 'repo');
-const sh = (cmd, args, cwd = repo, env = process.env) => spawnSync(cmd, args, { cwd, encoding: 'utf8', env });
-const bridge = (...args) => {
-  const r = sh(process.execPath, [CLI, ...args]);
+const sh = (cmd, args, cwd = repo, env = {}) => spawnSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
+const bridgeIn = (cwd, args, env) => {
+  const r = sh(process.execPath, [CLI, ...args], cwd, env);
   try { return JSON.parse(r.stdout); } catch { return { raw: r.stdout, stderr: r.stderr, code: r.status }; }
 };
-const bridgeEnv = (extraEnv, ...args) => {
-  const r = sh(process.execPath, [CLI, ...args], repo, { ...process.env, ...extraEnv });
-  try { return JSON.parse(r.stdout); } catch { return { raw: r.stdout, stderr: r.stderr, code: r.status }; }
+const bridge = (...args) => bridgeIn(repo, args);
+const commit = (dir, msg) => { sh('git', ['add', '-A'], dir); sh('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', msg], dir); };
+function mkRepo(name, files) {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir);
+  for (const [f, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), body);
+  sh('git', ['init', '-q'], dir);
+  commit(dir, 'init');
+  return dir;
+}
+const jobFiles = () => {
+  const repos = path.join(process.env.AGENT_BRIDGE_HOME, 'repos');
+  return fs.readdirSync(repos).flatMap((r) => fs.readdirSync(path.join(repos, r, 'jobs')).map((f) => path.join(repos, r, 'jobs', f)));
 };
+const savedJob = (id) => JSON.parse(fs.readFileSync(jobFiles().find((f) => f.endsWith(`${id}.json`)), 'utf8'));
+const bridgeEnv = (extraEnv, ...args) => bridgeIn(repo, args, extraEnv);
 
 test('end to end: run -> verify fails -> fix same session -> passes -> apply -> review -> handoff -> bakeoff -> report', () => {
   fs.mkdirSync(repo);
@@ -247,15 +259,16 @@ test('newJobId uses 4 random bytes (8 hex chars) and diff_cmd single-quotes work
   assert.match(newJobId(), /^j\d{4}-[0-9a-f]{8}$/);
   const r = bridge('run', '--model', 'hydrogen low', '--edit', 'quote test');
   assert.ok(r.diff_cmd.startsWith(`git -C '${r.worktree}' diff `), r.diff_cmd);
-  bridge('cleanup', r.job);
+  bridge('cleanup', r.job, '--force');
 });
 
 test('requireWorktree guards cleaned jobs for fix, handoff and review', () => {
   const r = bridge('run', '--model', 'hydrogen low', '--edit', 'clean me');
-  assert.deepEqual(bridge('cleanup', r.job).cleaned, [r.job]);
+  assert.deepEqual(bridge('cleanup', r.job, '--force').cleaned, [r.job]);
   assert.match(bridge('fix', r.job, 'more').error, /was cleaned up; its worktree is gone/);
   assert.match(bridge('handoff', r.job, '--model', 'cursor fable 5.2 high').error, /was cleaned up; its worktree is gone/);
   assert.match(bridge('review', r.job, '--model', 'cursor grok 4.7 medium').error, /was cleaned up; its worktree is gone/);
+  assert.match(bridge('apply', r.job).error, /was cleaned up; its worktree is gone/);
 });
 
 test('review counts numbered/bold findings, warns on reviewer commit without overwriting, and report uses last mark', () => {
@@ -278,7 +291,7 @@ test('review counts numbered/bold findings, warns on reviewer commit without ove
 
   const rep = sh(process.execPath, [CLI, 'report'], repo, { ...process.env, ...env }).stdout;
   assert.match(rep, /precision 33%/, rep);
-  bridgeEnv(env, 'cleanup', r.job);
+  bridgeEnv(env, 'cleanup', r.job, '--force');
 });
 
 test('report scorecard attributes handoff tokens and pass to the model that made each call', () => {
@@ -291,7 +304,7 @@ test('report scorecard attributes handoff tokens and pass to the model that made
   const rep = sh(process.execPath, [CLI, 'report'], repo, { ...process.env, ...env }).stdout;
   assert.match(rep, /gemini-4-hydrogen-low\s+1\s+0%\s+0%\s+-\s+1\.1k/, rep);
   assert.match(rep, /claude-fable-5-2-high\s+1\s+0%\s+100%\s+2\.0\s+2\.1k/, rep);
-  bridgeEnv(env, 'cleanup', r1.job);
+  bridgeEnv(env, 'cleanup', r1.job, '--force');
 });
 
 test('brief saves full text without truncation, refuses [truncated prefix, and skips newJob when fresh', () => {
@@ -312,4 +325,100 @@ test('brief saves full text without truncation, refuses [truncated prefix, and s
   const fresh = bridgeEnv(env, 'brief', '--model', 'hydrogen low');
   assert.equal(fresh.brief, 'fresh');
   assert.equal(fs.readdirSync(jobsDir).length, beforeCount, 'fresh brief creates no orphan job file');
+});
+
+test('cleanup refuses unapplied work; apply never leaves conflict markers and refuses to apply twice', () => {
+  const dir = mkRepo('repo2', { 'math.mjs': 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n' });
+  const b = (...args) => bridgeIn(dir, args);
+  const appended = b('run', '--model', 'hydrogen low', '--edit', 'APPEND_PLEASE');
+  const rewritten = b('run', '--model', 'hydrogen low', '--edit', 'rewrite it');
+  assert.equal(rewritten.status, 'completed', JSON.stringify(rewritten));
+
+  assert.match(b('cleanup', rewritten.job).error, /would be lost/);
+  assert.ok(fs.existsSync(rewritten.worktree), 'unapplied worktree kept');
+
+  fs.writeFileSync(path.join(dir, 'math.mjs'), 'l1\nl2\nl3\nl4\nl5\nL6\nl7\nl8\n');
+  commit(dir, 'user edit');
+  const conflict = b('apply', rewritten.job);
+  assert.match(conflict.error, /conflict/, JSON.stringify(conflict));
+  assert.deepEqual(conflict.conflicts, ['math.mjs']);
+  assert.equal(fs.readFileSync(path.join(dir, 'math.mjs'), 'utf8'), 'l1\nl2\nl3\nl4\nl5\nL6\nl7\nl8\n', 'no conflict markers');
+  assert.equal(sh('git', ['status', '--porcelain'], dir).stdout, '', 'tree and index untouched');
+  assert.equal(savedJob(rewritten.job).status, 'completed');
+
+  const ap = b('apply', appended.job);
+  assert.match(ap.result, /3-way merge/, JSON.stringify(ap));
+  assert.equal(fs.readFileSync(path.join(dir, 'math.mjs'), 'utf8'), 'l1\nl2\nl3\nl4\nl5\nL6\nl7\nl8\n// worker\n');
+  assert.match(b('apply', appended.job).error, /already applied/);
+
+  assert.deepEqual(b('cleanup', rewritten.job, '--force').cleaned, [rewritten.job]);
+  assert.ok(!fs.existsSync(rewritten.worktree));
+});
+
+test('non-UTF-8 diffs survive snapshot and apply; dependency dirs are cloned on macOS, not shared', () => {
+  const latin1 = (s) => Buffer.from(s, 'latin1');
+  const dir = mkRepo('repo3', { '.gitignore': 'node_modules\n', 'latin1.txt': latin1('caf\xe9\n') });
+  fs.mkdirSync(path.join(dir, 'node_modules/dep'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules/dep/index.js'), 'x\n');
+  fs.writeFileSync(path.join(dir, 'latin1.txt'), latin1('caf\xe9\nna\xefve\n')); // uncommitted
+  const r = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', 'LATIN1_PLEASE']);
+  assert.equal(r.status, 'completed', JSON.stringify(r));
+  assert.deepEqual(r.changed_files, ['latin1.txt']);
+  const want = latin1('caf\xe9\nna\xefve\nd\xe8s\n');
+  assert.ok(fs.readFileSync(path.join(r.worktree, 'latin1.txt')).equals(want), 'snapshot kept the bytes');
+  assert.ok(fs.existsSync(path.join(r.worktree, 'node_modules/dep/index.js')));
+  assert.equal(fs.lstatSync(path.join(r.worktree, 'node_modules')).isSymbolicLink(), process.platform !== 'darwin');
+  assert.match(bridgeIn(dir, ['apply', r.job]).result, /not staged/);
+  assert.ok(fs.readFileSync(path.join(dir, 'latin1.txt')).equals(want), 'apply kept the bytes');
+});
+
+test('a failed worktree setup leaves no worktree or branch behind', async () => {
+  const dir = mkRepo('repo5', { 'a.txt': 'a\n' });
+  fs.symlinkSync('/nonexistent/target', path.join(dir, 'dangling')); // untracked symlinks are copied as symlinks
+  const J = await import('../lib/jobs.mjs');
+  const state = J.stateDir(dir);
+  const ok = J.createWorktree(dir, state, 'jok');
+  assert.equal(fs.readlinkSync(path.join(ok.worktree, 'dangling')), '/nonexistent/target');
+  fs.mkdirSync(path.join(dir, 'locked'));
+  fs.writeFileSync(path.join(dir, 'locked/secret'), 'x');
+  fs.chmodSync(path.join(dir, 'locked/secret'), 0); // unreadable: copying untracked files fails after `worktree add`
+  if (process.getuid?.() !== 0) {
+    assert.throws(() => J.createWorktree(dir, state, 'jbad'));
+    assert.ok(!fs.existsSync(path.join(state, 'worktrees', 'jbad')));
+    assert.equal(sh('git', ['branch', '--list', 'agent-bridge/jbad'], dir).stdout, '');
+    assert.doesNotMatch(sh('git', ['worktree', 'list'], dir).stdout, /jbad/);
+  }
+});
+
+test('jobs never stay "running": verify timeout, internal error, killed bridge, stale job', async () => {
+  const dir = mkRepo('repo4', { 'math.mjs': 'x\n' });
+  const t0 = Date.now();
+  const slow = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', '--verify', 'sleep 30', 'x'], { AGENT_BRIDGE_VERIFY_TIMEOUT_MS: '300' });
+  assert.equal(slow.status, 'verify_failed', JSON.stringify(slow));
+  assert.equal(slow.verify.timed_out, true);
+  assert.ok(Date.now() - t0 < 15000, 'the check was killed, not waited for');
+  assert.equal(savedJob(slow.job).status, 'verify_failed');
+
+  const broken = bridgeIn(dir, ['run', '--model', 'hydrogen low', '--edit', 'BREAK_GIT']);
+  assert.equal(broken.status, 'failed', JSON.stringify(broken));
+  assert.match(broken.error, /git/);
+  assert.equal(savedJob(broken.job).status, 'failed');
+
+  const child = spawn(process.execPath, [CLI, 'run', '--model', 'cursor fable 5.2 high', '--edit', 'SLOW_PLEASE KILL_ME'], { cwd: dir, stdio: 'ignore' });
+  const closed = new Promise((r) => child.on('close', r));
+  const find = () => jobFiles().map((f) => JSON.parse(fs.readFileSync(f, 'utf8'))).find((j) => j.task.includes('KILL_ME'));
+  for (let i = 0; i < 100 && !(find()?.status === 'running' && fs.existsSync(path.join(find().worktree, 'partial.txt'))); i++) await new Promise((r) => setTimeout(r, 100));
+  child.kill('SIGTERM');
+  await closed;
+  const killed = find();
+  assert.equal(killed.status, 'died', 'saved as died, not left running');
+  assert.equal(sh('git', ['show', 'HEAD:partial.txt'], killed.worktree).stdout, 'half done\n', 'partial work committed');
+
+  // a "running" job whose pid is alive (here: reused by this test process) but which went silent long ago is dead
+  const file = jobFiles().find((f) => f.endsWith(`${killed.id}.json`));
+  fs.writeFileSync(file, JSON.stringify({ ...killed, status: 'running', pid: process.pid, updated: new Date().toISOString() }));
+  assert.equal(bridgeIn(dir, ['status', killed.id]).status, 'running');
+  fs.writeFileSync(file, JSON.stringify({ ...killed, status: 'running', pid: process.pid, updated: new Date(Date.now() - (killed.timeout + 16 * 60) * 1000).toISOString() }));
+  assert.equal(bridgeIn(dir, ['status', killed.id]).status, 'died');
+  assert.match(sh(process.execPath, [CLI, 'status'], dir).stdout, new RegExp(`${killed.id}\\s+died`));
 });

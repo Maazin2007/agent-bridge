@@ -34,6 +34,9 @@ else if (prompt.includes('PROJECT BRIEF that other coding agents')) {
   reply('SUCCESS', process.env.FAKE_BRIEF_RESPONSE || ('# Brief\\n' + 'Run tests with node test.mjs. '.repeat(10)));
 }
 else if (prompt.startsWith('READ-ONLY')) { reply('SUCCESS', `answer from ${args[args.indexOf('--model') + 1]}`); }
+else if (prompt.includes('BREAK_GIT')) { fs.rmSync('.git'); reply('SUCCESS', 'broke the worktree'); }
+else if (prompt.includes('APPEND_PLEASE')) { fs.appendFileSync('math.mjs', '// worker\n'); reply('SUCCESS', 'appended'); }
+else if (prompt.includes('LATIN1_PLEASE')) { fs.appendFileSync('latin1.txt', Buffer.from('d\xe8s\n', 'latin1')); reply('SUCCESS', 'appended'); }
 else if (prompt.includes('FOLLOW-UP')) {
   fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');
   reply('SUCCESS', 'fixed the operator');
