@@ -8,6 +8,10 @@ description: Delegate coding, research or review work from Claude Code to the us
 Claude and the user lead (plan, decide, verify). Workers on the user's other subscriptions do the typing.
 The CLI is `agent-bridge` (source: `bin/agent-bridge.mjs` in this plugin). Every command prints compact JSON; read `next` in it.
 
+**First run:** if `command -v agent-bridge` finds nothing (e.g. installed as a plugin), tell the user and, with their OK, link it
+once: `mkdir -p ~/.local/bin && ln -sf "<this skill's base directory>/../../bin/agent-bridge.mjs" ~/.local/bin/agent-bridge`
+(make sure `~/.local/bin` is on PATH). Until then, run it as `node <base directory>/../../bin/agent-bridge.mjs`.
+
 ## Rules
 
 1. **The user picks the model.** Translate their words to a model with `agent-bridge resolve "<their words>"`.

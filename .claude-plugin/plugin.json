@@ -2,5 +2,10 @@
   "name": "agent-bridge",
   "version": "0.1.0",
   "description": "Delegate work from Claude Code to your Antigravity (agy) and Cursor subscriptions: plain-English model picking, verified fix loops in the same worker session, cross-family review, bake-offs, quota checks and a savings scorecard.",
-  "license": "MIT"
+  "license": "MIT",
+  "author": {
+    "name": "Maazin2007",
+    "url": "https://github.com/Maazin2007"
+  },
+  "repository": "https://github.com/Maazin2007/agent-bridge"
 }

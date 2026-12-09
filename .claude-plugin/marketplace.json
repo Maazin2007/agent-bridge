@@ -1,0 +1,14 @@
+{
+  "name": "agent-bridge",
+  "description": "agent-bridge: Claude Code delegates to your Gemini and Cursor subscriptions and verifies the result.",
+  "owner": {
+    "name": "Maazin2007"
+  },
+  "plugins": [
+    {
+      "name": "agent-bridge",
+      "source": "./",
+      "description": "Delegate Claude Code work to your Antigravity (Gemini) and Cursor subscriptions, verified with your own tests."
+    }
+  ]
+}

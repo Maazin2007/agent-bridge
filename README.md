@@ -124,16 +124,27 @@ and the [model guide](skills/agent-bridge/models.md) says so.
 **Requirements:** Node 20+ (22.13+ for Cursor quota), git, and at least one of
 [`agy`](https://antigravity.google) (logged in) or `cursor-agent` (`cursor-agent login`). macOS or Linux.
 
+**One line, inside Claude Code:**
+
+```
+/plugin install agent-bridge --marketplace Maazin2007/agent-bridge
+```
+
+That installs the skill and the `/quota` command. The first time you delegate, Claude offers to put the
+`agent-bridge` CLI on your PATH (one symlink). On older Claude Code versions, run
+`/plugin marketplace add Maazin2007/agent-bridge` first, then `/plugin install agent-bridge@agent-bridge`.
+
+<details><summary>Manual install (without the plugin system)</summary>
+
 ```bash
 git clone https://github.com/Maazin2007/agent-bridge ~/tools/agent-bridge
 cd ~/tools/agent-bridge
-
 ln -s "$PWD/bin/agent-bridge.mjs" ~/.local/bin/agent-bridge     # any dir on your PATH
 ln -s "$PWD/skills/agent-bridge" ~/.claude/skills/agent-bridge  # teaches Claude Code the workflow
 ln -s "$PWD/commands/quota.md" ~/.claude/commands/quota.md      # /quota slash command
-
 agent-bridge models && agent-bridge quota                       # smoke test
 ```
+</details>
 
 **Live status bar** (optional, recommended). Add this to `~/.claude/settings.json`:
 
