@@ -18,7 +18,13 @@ The CLI is `agent-bridge` (source: `bin/agent-bridge.mjs` in this plugin). Every
 3. **Run workers in the background**: call Bash with `run_in_background: true`, keep working or wait for the
    completion notification. Never poll. Several jobs can run in parallel (each edit job has its own worktree).
 4. **Never paste the worker's transcript into the conversation.** Use the result JSON, the diff, and the log only if stuck.
-5. Mention `privacy` notes (non-zero-data-retention models) before sending private code to such a model the first time.
+5. **Effort is speed.** high/xhigh/max models can think for 10-25 minutes. For reviews and questions, suggest medium
+   unless the user asked for more. Time limits default by effort (low 5m, medium 10m, high 20m, xhigh 25m, max 30m).
+6. If the user asks "is it stuck?" / "what's it doing?": `agent-bridge status` shows live progress for running jobs
+   (minutes, tool calls, last file read, thinking/writing). To stop one: `agent-bridge cancel <job>` (partial work kept,
+   status `cancelled`, then offer `fix` or `handoff`). The user also sees running jobs in the status bar and gets a
+   macOS notification when each job ends.
+7. Mention `privacy` notes (non-zero-data-retention models) before sending private code to such a model the first time.
 
 ## Workflow for a coding task
 
@@ -44,6 +50,8 @@ Then, on the result:
 
 `agent-bridge run --model "<m>" "<question>"` (no `--edit`) for repo mapping, research, explanations, plans.
 Follow-ups go to the same session: `agent-bridge fix <job> "<follow-up question>"`.
+Several `--model` flags ask all of them in parallel (one command, one notification). Then merge the answers for the user:
+group overlapping points, credit which model found what, flag disagreements, and verify claims against the code first.
 
 ## Cross-family review
 

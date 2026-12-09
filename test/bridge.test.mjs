@@ -2,7 +2,7 @@
 // Unit tests for the parsers/matcher plus an end-to-end loop against fake worker CLIs (no tokens spent).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,6 +15,7 @@ process.env.AGENT_BRIDGE_HOME = path.join(tmp, 'home');
 process.env.AGY_BIN = path.join(here, 'fakes/agy.mjs');
 process.env.CURSOR_BIN = path.join(here, 'fakes/cursor-agent.mjs');
 process.env.AGENT_BRIDGE_CURSOR_QUOTA = 'off';
+process.env.AGENT_BRIDGE_NOTIFY = 'off';
 for (const f of ['agy.mjs', 'cursor-agent.mjs']) fs.chmodSync(path.join(here, 'fakes', f), 0o755);
 
 const { fixJson, parseAgy, parseCursor, resolveModel, parseAgyModels, parseCursorModels, classify } = await import('../lib/workers.mjs');
@@ -162,4 +163,33 @@ test('end to end: run -> verify fails -> fix same session -> passes -> apply -> 
   assert.match(rep, /SCORECARD/);
   assert.match(rep, /gemini-4-hydrogen-low\s+2\s+0%\s+50%\s+2\.0/, rep);
   assert.match(rep, /precision 50%/);
+});
+
+test('slow job: live progress, status bar, cancel keeps partial result, compact log, effort timeout', async () => {
+  const child = spawn(process.execPath, [CLI, 'run', '--model', 'cursor fable 5.2 high', 'SLOW_PLEASE look around'], { cwd: repo });
+  let stdout = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  const until = async (fn) => { for (let i = 0; i < 100; i++) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } throw new Error('timed out waiting'); };
+  const line = await until(() => { const l = sh(process.execPath, [CLI, 'status']).stdout; return /running[\s\S]*1 tool call · last: read \.\/math\.mjs · thinking/.test(l) && l; });
+  const id = line.match(/(j\d{4}-[0-9a-f]{4})\s+running/)[1];
+  assert.match(sh(process.execPath, [CLI, 'statusline']).stdout, /▶ claude-fable-5-2-high \dm/);
+  const job = JSON.parse(fs.readFileSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos', fs.readdirSync(path.join(process.env.AGENT_BRIDGE_HOME, 'repos')).find((d) => d.startsWith('repo-')), 'jobs', `${id}.json`)));
+  assert.equal(job.timeout, 1200, 'high effort -> 20 minutes');
+  assert.equal(bridge('cancel', id).cancelling, true);
+  await new Promise((r) => child.on('close', r));
+  const res = JSON.parse(stdout);
+  assert.equal(res.status, 'cancelled');
+  assert.match(res.next, /handoff/);
+  const log = fs.readFileSync(res.log, 'utf8');
+  assert.match(log, /\{"type":"thinking","text":"I should read"\}/, 'reasoning deltas merged into one line');
+  assert.doesNotMatch(log, /"subtype":"delta"/);
+  assert.match(bridge('cancel', id).error, /not running/);
+});
+
+test('several models answer a read-only question in parallel; bad numbers are rejected', () => {
+  const r = bridge('run', '--model', 'hydrogen low', '--model', 'cursor grok 4.7 medium', 'what does add do?');
+  assert.equal(r.results.length, 2);
+  assert.deepEqual(r.results.map((x) => x.provider).sort(), ['agy', 'cursor']);
+  assert.match(bridge('run', '--model', 'hydrogen low', '--model', 'neon high', '--edit', 'x').error, /bakeoff/);
+  assert.match(bridge('run', '--model', 'hydrogen low', '--timeout', '10m', 'x').error, /positive number/);
 });

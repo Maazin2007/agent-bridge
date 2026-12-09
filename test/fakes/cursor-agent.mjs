@@ -13,6 +13,12 @@ const ri = args.indexOf('--resume');
 const sid = ri >= 0 ? args[ri + 1] : crypto.randomUUID();
 const emit = (o) => console.log(JSON.stringify({ ...o, session_id: sid }));
 emit({ type: 'system', subtype: 'init', model: 'fake' });
+if (prompt.includes('SLOW_PLEASE')) {
+  for (const w of ['I', ' should', ' read']) emit({ type: 'thinking', subtype: 'delta', text: w });
+  emit({ type: 'tool_call', subtype: 'started', tool_call: { readToolCall: { args: { path: `${process.cwd()}/math.mjs` } } } });
+  emit({ type: 'thinking', subtype: 'delta', text: ' hmm' });
+  await new Promise((r) => setTimeout(r, 30000)); // long enough to be cancelled
+}
 if (!prompt.startsWith('READ-ONLY')) fs.writeFileSync('math.mjs', 'export const add = (a, b) => a + b;\n');
 const text = prompt.startsWith('READ-ONLY') ? 'looks fine' : 'finished the work';
 emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });

@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as J from '../lib/jobs.mjs';
-import { loadModels, resolveModel, runWorker, family } from '../lib/workers.mjs';
+import { spawn } from 'node:child_process';
+import { loadModels, resolveModel, runWorker, family, progress, defaultTimeout, effortOf } from '../lib/workers.mjs';
 import { agyQuota, cursorQuota, quotaCheck } from '../lib/quota.mjs';
 
 const MAX_ROUNDS = 3;
@@ -20,7 +21,8 @@ const HELP = `agent-bridge <command> [options]
   resolve "<plain english>"            show which exact model a phrase means
   quota [--json]                       quota bars for both, running jobs, today's usage (no model calls)
   run --model "<m>" [--edit] [--verify "<cmd>"] "<task>"
-                                       read-only by default; --edit works in an isolated worktree
+                                       read-only by default; --edit works in an isolated worktree.
+                                       Read-only with several --model: all answer in parallel
   fix <job> "<notes>" [--force]        resume the SAME worker session with notes / failing checks
   handoff <job> --model "<m>" ["<notes>"]  continue a stopped job with another model, keeping its work
   review [<job>] --model "<m>" [--focus bugs|security|architecture|adversarial]
@@ -30,10 +32,12 @@ const HELP = `agent-bridge <command> [options]
   brief --model "<m>" [--force]        write/refresh the shared project brief
   apply <job>                          apply a job's changes to your working tree (uncommitted)
   cleanup <job> | --all                remove a job's worktree (--all: every applied job in this repo)
-  status [<job>] [--all]               list jobs, or show one job's last result
+  status [<job>] [--all]               list jobs (with live progress), or show one job
+  cancel <job>                         stop a running worker; partial work is kept
+  statusline                           one-line summary for Claude Code's status bar
   report [--days 7]                    savings, scorecard and quota
 
-  common: --provider agy|cursor  --cwd <dir>  --timeout <sec, default 1200>  --no-brief`;
+  common: --provider agy|cursor  --cwd <dir>  --timeout <sec; default by effort: low 5m, medium 10m, high 20m, xhigh 25m, max 30m>  --no-brief`;
 
 let o, positionals;
 try {
@@ -44,12 +48,18 @@ try {
       edit: { type: 'boolean' }, verify: { type: 'string' }, timeout: { type: 'string' },
       cwd: { type: 'string' }, focus: { type: 'string' }, force: { type: 'boolean' },
       'no-brief': { type: 'boolean' }, confirmed: { type: 'string' }, refresh: { type: 'boolean' },
-      days: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      days: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' }, 'refresh-cache': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     },
   }));
 } catch (e) { console.log(JSON.stringify({ error: e.message })); process.exit(2); }
 const [cmd, ...rest] = positionals;
 
+function posNumber(name, fallback) {
+  if (o[name] === undefined) return fallback;
+  const n = Number(o[name]);
+  if (!Number.isFinite(n) || n <= 0) die(`--${name} must be a positive number (got "${o[name]}")`);
+  return n;
+}
 const out = (x) => console.log(typeof x === 'string' ? x : JSON.stringify(x, null, 2));
 function die(error, extra = {}) { out({ error, ...extra }); process.exit(2); }
 const headCap = (s, max, note) => (s.length <= max ? s : `${s.slice(0, max)}\n[... truncated: ${note}]`);
@@ -108,7 +118,7 @@ function newJob({ task, model, mode, briefed = true }) {
   const job = {
     id, root, state_dir: dir, task, mode, cwd: mode === 'edit' ? null : cwd,
     provider: model.provider, model: model.id, label: model.label, origin_model: model.id,
-    verify: o.verify || null, timeout: Number(o.timeout || 1200),
+    verify: o.verify || null, timeout: posNumber('timeout', defaultTimeout(model.id)),
     log: path.join(dir, 'logs', `${id}.log`), created: new Date().toISOString(), round: 0, history: [],
   };
   if (mode === 'edit') Object.assign(job, J.createWorktree(root, dir, id));
@@ -134,7 +144,7 @@ function nextHint(job, res) {
         ? `Review the diff with diff_cmd. Then: agent-bridge apply ${job.id} | ${fix} | agent-bridge review ${job.id} --model "<different family>"`
         : `Follow up with: agent-bridge fix ${job.id} "<question>"`;
     case 'verify_failed': return `Read verify.output_tail and the diff, then ${fix}`;
-    case 'quota_exceeded': case 'timeout': case 'failed': case 'died':
+    case 'quota_exceeded': case 'timeout': case 'failed': case 'died': case 'cancelled':
       return `Work so far is kept. Continue with another model: agent-bridge handoff ${job.id} --model "<model>"`;
     case 'auth_failed': return `Tell the user to log in to ${job.provider === 'agy' ? 'agy' : 'cursor-agent (cursor-agent login)'}.`;
     default: return undefined;
@@ -151,6 +161,7 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
   } else {
     job.status = 'running';
     job.pid = process.pid;
+    job.started_at = new Date().toISOString();
     J.saveJob(job);
     const watch = job.mode !== 'edit' && J.repoRoot(job.cwd || job.root);
     var before = watch ? J.tryGit(watch, 'status', '--porcelain') : null;
@@ -200,6 +211,7 @@ async function execute(job, prompt, action, { session = null, summaryMax = SUMMA
     origin_model: job.origin_model, round: job.round, status, verify: verify ? verify.passed : null,
     elapsed_sec: w.elapsed_sec, ...(w.usage || {}), returned_chars: JSON.stringify(res).length, ...extra,
   });
+  notify(job, res);
   return res;
 }
 
@@ -241,6 +253,27 @@ function quotaLines(aq, cq) {
   return lines;
 }
 
+// macOS notification when a job ends, so the user notices even in another window. Fire and forget.
+function notify(job, res) {
+  if (process.platform !== 'darwin' || process.env.AGENT_BRIDGE_NOTIFY === 'off') return;
+  const icon = { passed: '✅', completed: '✅', verify_failed: '❌', cancelled: '⏹' }[res.status] || '⚠️';
+  const extra = res.findings !== undefined ? `${res.findings} findings` : res.changed_files ? `${res.changed_files.length} files changed` : '';
+  const msg = `${icon} ${res.status}${extra ? ` · ${extra}` : ''} · ${Math.round((res.elapsed_sec || 0) / 60)}m`;
+  try {
+    spawn('osascript', ['-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title (item 2 of argv)', '-e', 'end run',
+      msg, `agent-bridge: ${job.model}`], { stdio: 'ignore', detached: true }).unref();
+  } catch { /* notifications are optional */ }
+}
+
+// Quota cache for the status bar (which must answer instantly). Refreshed in the background when older than 5 min.
+const QUOTA_CACHE = path.join(J.HOME, 'quota-cache.json');
+const QUOTA_TTL_MS = 5 * 60000;
+async function freshQuota() {
+  const q = { at: Date.now(), agy: agyQuota(), cursor: await cursorQuota() };
+  J.writeJson(QUOTA_CACHE, q);
+  return q;
+}
+
 // ---------- commands ----------
 
 const commands = {
@@ -256,15 +289,16 @@ const commands = {
   async resolve() { out(pickModel(rest.join(' '))); },
 
   async quota() {
-    const aq = agyQuota();
-    const cq = await cursorQuota();
+    const { agy: aq, cursor: cq } = await freshQuota();
+    if (o['refresh-cache']) return;
     if (o.json) return out({ agy: aq, cursor: cq });
     const lines = quotaLines(aq, cq);
 
     const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
     lines.push('', `RUNNING JOBS (${running.length})`);
     for (const j of running) {
-      lines.push(`  ${j.id}  ${`${j.provider}:${j.model}`.padEnd(34)} ${untilOrSince(j.updated).padStart(8)}  ${path.basename(j.root)}: ${j.task.replace(/\s+/g, ' ').slice(0, 50)}`);
+      lines.push(`  ${j.id}  ${`${j.provider}:${j.model}`.padEnd(34)} ${path.basename(j.root)}: ${j.task.replace(/\s+/g, ' ').slice(0, 50)}`);
+      lines.push(`             ${progress(j)}`);
     }
     if (!running.length) lines.push('  none');
 
@@ -279,7 +313,14 @@ const commands = {
 
   async run() {
     const task = rest.join(' ').trim() || die('give the task as the last argument');
-    const { job, brief } = newJob({ task, model: pickModel(o.model?.[0]), mode: o.edit ? 'edit' : 'readonly' });
+    const models = (o.model || [undefined]).map(pickModel);
+    if (models.length > 1) {
+      if (o.edit) die('several models editing the same task is a bakeoff: use agent-bridge bakeoff');
+      const jobs = models.map((model) => newJob({ task, model, mode: 'readonly' }));
+      const results = await Promise.all(jobs.map(({ job, brief }) => execute(job, taskPrompt(job, brief), 'run', { summaryMax: 12000 })));
+      return out({ results, next: 'Merge the answers for the user: group overlapping points, credit which model found what, flag disagreements, verify claims against the code.' });
+    }
+    const { job, brief } = newJob({ task, model: models[0], mode: o.edit ? 'edit' : 'readonly' });
     out(await execute(job, taskPrompt(job, brief), 'run', { summaryMax: job.mode === 'edit' ? SUMMARY_MAX : 12000 }));
   },
 
@@ -463,9 +504,42 @@ Be concrete and factual, no filler. Output only the brief.`;
     out({ cleaned: done });
   },
 
+  async cancel() {
+    const job = J.loadJob(rest[0] || die('which job?'));
+    if (job.status !== 'running') die(`job ${job.id} is ${job.status}, not running`);
+    process.kill(job.pid, 'SIGUSR2');
+    out({ job: job.id, cancelling: true, next: `Partial work is kept. In a few seconds: agent-bridge status ${job.id}` });
+  },
+
+  // Claude Code status bar: must be instant, so it reads cached quota and refreshes it in the background.
+  async statusline() {
+    const q = J.readJson(QUOTA_CACHE);
+    if (!q || Date.now() - q.at > QUOTA_TTL_MS) {
+      spawn(process.execPath, [process.argv[1], 'quota', '--refresh-cache'], { stdio: 'ignore', detached: true }).unref();
+    }
+    const parts = [];
+    const pools = q?.agy?.pools;
+    if (pools?.['Gemini Models']) {
+      const left = Math.min(...Object.values(pools['Gemini Models']).map((w) => w.remaining_pct));
+      parts.push(`agy ${left}%${left < 20 ? ' ⚠' : ''}`);
+    }
+    if (typeof q?.cursor?.total_used_pct === 'number') {
+      const left = Math.round(100 - Math.max(q.cursor.auto_used_pct ?? 0, q.cursor.api_used_pct ?? 0));
+      parts.push(`cursor ${left}%${left < 20 ? ' ⚠' : ''}`);
+    }
+    const running = J.allJobs().filter((j) => j.status === 'running' && J.pidAlive(j.pid));
+    for (const j of running.slice(0, 2)) {
+      const mins = j.started_at ? Math.round((Date.now() - Date.parse(j.started_at)) / 60000) : 0;
+      parts.push(`▶ ${j.model} ${mins}m`);
+    }
+    if (running.length > 2) parts.push(`+${running.length - 2} more`);
+    process.stdout.write(parts.length ? parts.join(' · ') : 'agent-bridge: idle');
+  },
+
   async status() {
     if (rest[0]) {
       const job = J.loadJob(rest[0]);
+      if (job.status === 'running') return out({ job: job.id, status: 'running', model: `${job.provider}:${job.model}`, progress: progress(job), task: job.task });
       return out({ ...job.last_result, status: job.status, task: job.task, history: job.history });
     }
     const root = J.repoRoot(path.resolve(o.cwd || process.cwd())) || path.resolve(o.cwd || process.cwd());
@@ -473,11 +547,11 @@ Be concrete and factual, no filler. Output only the brief.`;
       .map((j) => (j.status === 'running' && !J.pidAlive(j.pid) ? { ...j, status: 'died' } : j))
       .sort((a, b) => b.created.localeCompare(a.created)).slice(0, 25);
     if (!jobs.length) return out('no jobs yet');
-    out(jobs.map((j) => `${j.id}  ${j.status.padEnd(14)} ${`${j.provider}:${j.model}`.padEnd(40)} r${j.round}  ${j.cleaned ? 'cleaned ' : ''}${j.task.replace(/\s+/g, ' ').slice(0, 60)}`).join('\n'));
+    out(jobs.map((j) => `${j.id}  ${(j.status || 'unknown').padEnd(14)} ${`${j.provider}:${j.model}`.padEnd(40)} r${j.round}  ${j.cleaned ? 'cleaned ' : ''}${j.task.replace(/\s+/g, ' ').slice(0, 60)}${j.status === 'running' ? `\n             ${progress(j)}` : ''}`).join('\n'));
   },
 
   async report() {
-    const days = Number(o.days || 7);
+    const days = posNumber('days', 7);
     const since = new Date(Date.now() - days * 864e5).toISOString();
     const all = J.readLedger().filter((e) => e.ts >= since);
     const calls = all.filter((e) => e.kind === 'call');
@@ -537,7 +611,8 @@ Be concrete and factual, no filler. Output only the brief.`;
       for (const [m, r] of Object.entries(reviews)) lines.push(`  ${m.padEnd(34)} ${r.reviews} reviews, ${r.findings} findings, precision ${pct(r.confirmed, r.marked)}`);
     }
 
-    lines.push('', ...quotaLines(agyQuota(), await cursorQuota()));
+    const q = await freshQuota();
+    lines.push('', ...quotaLines(q.agy, q.cursor));
     out(lines.join('\n'));
   },
 };
